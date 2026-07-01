@@ -177,9 +177,7 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 	}
 	log.G(ctx).Infof("[hostdir] ConstructCubeletReq: volumes_after_inject=%d", len(req.Volumes))
 
-	if err = injectEnvdSidecar(ctx, req, out); err != nil {
-		return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
-	}
+	injectEnvdSidecar(ctx, req, out)
 
 	if err = checkAndGetVolumes(req, out); err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
