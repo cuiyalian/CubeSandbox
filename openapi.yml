@@ -938,10 +938,18 @@ components:
       - name
       - path
       properties:
+        hostPath:
+          type:
+          - string
+          - 'null'
         name:
           type: string
         path:
           type: string
+        readOnly:
+          type:
+          - boolean
+          - 'null'
     TemplateCompatAdoptResponseView:
       type: object
       required:
@@ -1019,15 +1027,15 @@ components:
           - 'null'
           description: Whether public internet access is allowed for sandboxes from this template.
         createRequest: {}
+        instanceType:
+          type:
+          - string
+          - 'null'
         jobID:
           type:
           - string
           - 'null'
           description: Latest create/rebuild job id for the template.
-        instanceType:
-          type:
-          - string
-          - 'null'
         lastError:
           type:
           - string
@@ -1105,6 +1113,11 @@ components:
           type:
           - string
           - 'null'
+        jobID:
+          type:
+          - string
+          - 'null'
+          description: Latest create/rebuild job id for the template.
         lastError:
           type:
           - string
@@ -1117,11 +1130,6 @@ components:
           type:
           - string
           - 'null'
-        jobID:
-          type:
-          - string
-          - 'null'
-          description: Latest create/rebuild job id for the template.
     VersionMatrixView:
       type: object
       description: Full node x component version matrix.

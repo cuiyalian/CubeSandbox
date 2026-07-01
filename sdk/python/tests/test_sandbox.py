@@ -665,6 +665,22 @@ class TestListSandboxesV1:
             result = Sandbox.list(config=make_config())
         assert result == data
 
+    def test_list_includes_volume_mounts(self):
+        data = [{
+            **SANDBOX_DATA,
+            "volumeMounts": [{
+                "name": "hostdir-0",
+                "path": "/mnt/data",
+                "hostPath": "/tmp/data",
+                "readOnly": True,
+            }],
+        }]
+        with patch("requests.Session.get", return_value=mock_response(data)):
+            result = Sandbox.list(config=make_config())
+
+        assert len(result) == 1
+        assert result[0]["volumeMounts"][0]["hostPath"] == "/tmp/data"
+
     def test_list_empty(self):
         with patch("requests.Session.get", return_value=mock_response([])):
             result = Sandbox.list(config=make_config())
@@ -690,6 +706,21 @@ class TestListSandboxesV2:
         with patch("requests.Session.get", return_value=mock_response(data)):
             result = Sandbox.list_v2(config=make_config())
         assert result == data
+
+    def test_list_v2_includes_volume_mounts(self):
+        data = [{
+            **SANDBOX_DATA,
+            "volumeMounts": [{
+                "name": "hostdir-0",
+                "path": "/mnt/ro",
+                "hostPath": "/tmp/ro",
+                "readOnly": True,
+            }],
+        }]
+        with patch("requests.Session.get", return_value=mock_response(data)):
+            result = Sandbox.list_v2(config=make_config())
+
+        assert result[0]["volumeMounts"][0]["path"] == "/mnt/ro"
 
     def test_list_v2_calls_correct_endpoint(self):
         with patch("requests.Session.get", return_value=mock_response([])) as m:
@@ -723,6 +754,27 @@ class TestGetInfo:
         with patch.object(sb._session, "get", return_value=mock_response(info)):
             result = sb.get_info()
         assert result["state"] == "paused"
+
+    def test_get_info_includes_volume_mounts(self):
+        sb = make_sandbox()
+        info = {
+            **SANDBOX_DATA,
+            "volumeMounts": [{
+                "name": "hostdir-0",
+                "path": "/mnt/data",
+                "hostPath": "/tmp/data",
+                "readOnly": True,
+            }],
+        }
+        with patch.object(sb._session, "get", return_value=mock_response(info)):
+            result = sb.get_info()
+
+        mounts = result["volumeMounts"]
+        assert len(mounts) == 1
+        assert mounts[0]["name"] == "hostdir-0"
+        assert mounts[0]["path"] == "/mnt/data"
+        assert mounts[0]["hostPath"] == "/tmp/data"
+        assert mounts[0]["readOnly"] is True
 
     def test_get_info_not_found(self):
         sb = make_sandbox()
