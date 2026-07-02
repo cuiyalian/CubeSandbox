@@ -18,6 +18,7 @@ use serde_json::Value;
 use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
 use uuid::Uuid;
 
+use crate::state::prune_expired_terminal_tickets;
 use crate::{
     error::{AppError, AppResult},
     logging::{LogEvent, LogLevel},
@@ -43,6 +44,7 @@ enum AuthCredential {
 
 #[utoipa::path(
     post,
+    tag = "terminal",
     path = "/sandboxes/{sandboxID}/terminal/sessions",
     params(
         ("sandboxID" = String, Path, description = "Sandbox identifier")
@@ -94,7 +96,7 @@ pub async fn create_terminal_session(
         ticket.clone(),
         TerminalTicket {
             sandbox_id: sandbox_id.clone(),
-            container_id,
+            container_id: Some(container_id),
             session_id: session_id.clone(),
             request_id,
             operator: operator.clone(),
@@ -128,6 +130,7 @@ pub async fn create_terminal_session(
 
 #[utoipa::path(
     get,
+    tag = "terminal",
     path = "/sandboxes/{sandboxID}/terminal/ws",
     params(
         ("sandboxID" = String, Path, description = "Sandbox identifier"),
@@ -182,7 +185,7 @@ fn select_terminal_container(
     sandbox_id: &str,
     containers: &[SandboxContainer],
     requested: Option<&str>,
-) -> AppResult<Option<String>> {
+) -> AppResult<String> {
     if let Some(container_id) = requested {
         let Some(container) = containers.iter().find(|c| c.container_id == container_id) else {
             return Err(AppError::NotFound(format!(
@@ -196,21 +199,19 @@ fn select_terminal_container(
                 container_id
             )));
         }
-        return Ok(Some(container.container_id.clone()));
+        return Ok(container.container_id.clone());
     }
 
-    Ok(containers
+    containers
         .iter()
         .find(|c| c.state == "running" && (c.kind == "sandbox" || c.container_id == sandbox_id))
         .or_else(|| containers.iter().find(|c| c.state == "running"))
-        .map(|c| c.container_id.clone()))
+        .map(|c| c.container_id.clone())
+        .ok_or_else(|| AppError::Conflict("no running container found".to_string()))
 }
 
 fn prune_expired_tickets(state: &AppState) {
-    let now = Utc::now();
-    state
-        .terminal_tickets
-        .retain(|_, ticket| ticket.expires_at > now);
+    prune_expired_terminal_tickets(state.terminal_tickets.as_ref(), Utc::now());
 }
 
 async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: WebSocket) {
@@ -575,14 +576,15 @@ mod tests {
 
         let selected = select_terminal_container("sandbox-1", &containers, None).unwrap();
 
-        assert_eq!(selected.as_deref(), Some("sandbox-1"));
+        assert_eq!(selected, "sandbox-1");
     }
 
     #[test]
-    fn select_terminal_container_falls_back_when_metadata_is_empty() {
-        let selected = select_terminal_container("sandbox-1", &[], None).unwrap();
+    fn select_terminal_container_rejects_when_metadata_is_empty() {
+        let err = select_terminal_container("sandbox-1", &[], None)
+            .expect_err("empty container metadata should be rejected");
 
-        assert_eq!(selected, None);
+        assert!(matches!(err, AppError::Conflict(_)));
     }
 
     #[test]

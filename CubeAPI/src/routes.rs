@@ -87,7 +87,7 @@ fn build_cubeapi_router(state: &AppState, auth_configured: bool) -> Router<AppSt
         .route("/health", get(health::health))
         .merge(build_auth_routes(state))
         .merge(build_sandbox_routes(state, auth_configured))
-        .merge(build_terminal_routes())
+        .merge(build_terminal_routes(state))
         .merge(build_template_routes(state, auth_configured))
         .merge(build_cluster_routes(state, auth_configured))
         .merge(build_agenthub_routes(state, auth_configured))
@@ -156,16 +156,18 @@ fn build_sandbox_routes(state: &AppState, auth_configured: bool) -> Router<AppSt
     with_auth_and_rate_limit(routes, state, auth_configured)
 }
 
-fn build_terminal_routes() -> Router<AppState> {
-    Router::new()
+fn build_terminal_routes(state: &AppState) -> Router<AppState> {
+    let session_route = Router::new()
         .route(
             "/sandboxes/:sandboxID/terminal/sessions",
             post(terminal::create_terminal_session),
         )
-        .route(
-            "/sandboxes/:sandboxID/terminal/ws",
-            get(terminal::terminal_ws),
-        )
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit));
+
+    Router::new().merge(session_route).route(
+        "/sandboxes/:sandboxID/terminal/ws",
+        get(terminal::terminal_ws),
+    )
 }
 
 /// Sandbox-rooted routes that must run on the long (240 s) budget.  Snapshot
@@ -454,6 +456,28 @@ mod tests {
         server
             .post("/cubeapi/v1/auth/login")
             .json(&login_body)
+            .await
+            .assert_status(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn terminal_session_route_is_rate_limited() {
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = "http://127.0.0.1:9".to_string();
+        config.rate_limit_per_sec = 1;
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+        let body = serde_json::json!({});
+
+        let first = server
+            .post("/cubeapi/v1/sandboxes/sandbox-1/terminal/sessions")
+            .json(&body)
+            .await;
+        assert_ne!(first.status_code(), StatusCode::TOO_MANY_REQUESTS);
+
+        server
+            .post("/cubeapi/v1/sandboxes/sandbox-1/terminal/sessions")
+            .json(&body)
             .await
             .assert_status(StatusCode::TOO_MANY_REQUESTS);
     }

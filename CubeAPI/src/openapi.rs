@@ -110,7 +110,8 @@ impl Modify for SecurityAddon {
         (name = "health", description = "Health and liveness"),
         (name = "cluster", description = "Cluster and node inventory"),
         (name = "templates", description = "Template catalog"),
-        (name = "sandboxes", description = "Sandbox lifecycle and logs")
+        (name = "sandboxes", description = "Sandbox lifecycle and logs"),
+        (name = "terminal", description = "Interactive sandbox terminal sessions")
     )
 )]
 struct ApiDoc;

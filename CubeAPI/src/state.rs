@@ -11,6 +11,9 @@ use dashmap::DashMap;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
+
+const TERMINAL_TICKET_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct TerminalTicket {
@@ -82,6 +85,9 @@ impl AppState {
             None => None,
         };
 
+        let terminal_tickets = Arc::new(DashMap::new());
+        spawn_terminal_ticket_pruner(terminal_tickets.clone());
+
         Self {
             rate_limiter,
             http_client,
@@ -89,7 +95,60 @@ impl AppState {
             logger,
             config: Arc::new(config),
             agenthub_store,
-            terminal_tickets: Arc::new(DashMap::new()),
+            terminal_tickets,
         }
+    }
+}
+
+pub(crate) fn prune_expired_terminal_tickets(
+    tickets: &DashMap<String, TerminalTicket>,
+    now: DateTime<Utc>,
+) {
+    tickets.retain(|_, ticket| ticket.expires_at > now);
+}
+
+fn spawn_terminal_ticket_pruner(tickets: Arc<DashMap<String, TerminalTicket>>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(TERMINAL_TICKET_PRUNE_INTERVAL);
+        loop {
+            interval.tick().await;
+            prune_expired_terminal_tickets(tickets.as_ref(), Utc::now());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    fn ticket(expires_at: DateTime<Utc>) -> TerminalTicket {
+        TerminalTicket {
+            sandbox_id: "sandbox-1".to_string(),
+            container_id: Some("container-1".to_string()),
+            session_id: "session-1".to_string(),
+            request_id: "request-1".to_string(),
+            operator: "operator-1".to_string(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn prune_expired_terminal_tickets_removes_only_expired_entries() {
+        let tickets = DashMap::new();
+        let now = Utc::now();
+        tickets.insert(
+            "expired".to_string(),
+            ticket(now - ChronoDuration::seconds(1)),
+        );
+        tickets.insert(
+            "valid".to_string(),
+            ticket(now + ChronoDuration::seconds(60)),
+        );
+
+        prune_expired_terminal_tickets(&tickets, now);
+
+        assert!(!tickets.contains_key("expired"));
+        assert!(tickets.contains_key("valid"));
     }
 }
