@@ -86,7 +86,7 @@ impl AppState {
         };
 
         let terminal_tickets = Arc::new(DashMap::new());
-        spawn_terminal_ticket_pruner(terminal_tickets.clone());
+        spawn_terminal_ticket_pruner(terminal_tickets.clone(), TERMINAL_TICKET_PRUNE_INTERVAL);
 
         Self {
             rate_limiter,
@@ -107,9 +107,12 @@ pub(crate) fn prune_expired_terminal_tickets(
     tickets.retain(|_, ticket| ticket.expires_at > now);
 }
 
-fn spawn_terminal_ticket_pruner(tickets: Arc<DashMap<String, TerminalTicket>>) {
+fn spawn_terminal_ticket_pruner(
+    tickets: Arc<DashMap<String, TerminalTicket>>,
+    interval_duration: Duration,
+) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(TERMINAL_TICKET_PRUNE_INTERVAL);
+        let mut interval = tokio::time::interval(interval_duration);
         loop {
             interval.tick().await;
             prune_expired_terminal_tickets(tickets.as_ref(), Utc::now());
@@ -147,6 +150,33 @@ mod tests {
         );
 
         prune_expired_terminal_tickets(&tickets, now);
+
+        assert!(!tickets.contains_key("expired"));
+        assert!(tickets.contains_key("valid"));
+    }
+
+    #[tokio::test]
+    async fn terminal_ticket_pruner_removes_expired_entries_periodically() {
+        let tickets = Arc::new(DashMap::new());
+        let now = Utc::now();
+        tickets.insert(
+            "expired".to_string(),
+            ticket(now - ChronoDuration::seconds(1)),
+        );
+        tickets.insert(
+            "valid".to_string(),
+            ticket(now + ChronoDuration::seconds(60)),
+        );
+
+        spawn_terminal_ticket_pruner(tickets.clone(), Duration::from_millis(5));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tickets.contains_key("expired") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expired terminal ticket should be pruned");
 
         assert!(!tickets.contains_key("expired"));
         assert!(tickets.contains_key("valid"));

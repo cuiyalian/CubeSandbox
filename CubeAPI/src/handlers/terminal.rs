@@ -7,7 +7,7 @@ use axum::{
         ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -15,7 +15,10 @@ use chrono::{Duration, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message as UpstreamMessage},
+};
 use uuid::Uuid;
 
 use crate::state::prune_expired_terminal_tickets;
@@ -30,6 +33,7 @@ use crate::{
 use dashmap::DashMap;
 
 const TERMINAL_TICKET_TTL_SECS: i64 = 60;
+const TERMINAL_WS_MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 const SESSION_HEADER: &str = "x-session-token";
 
 #[derive(Debug, Deserialize)]
@@ -154,7 +158,9 @@ pub async fn terminal_ws(
         Utc::now(),
     )?;
 
-    Ok(ws.on_upgrade(move |socket| proxy_terminal_ws(state, ticket, socket)))
+    Ok(ws
+        .max_message_size(TERMINAL_WS_MAX_MESSAGE_SIZE)
+        .on_upgrade(move |socket| proxy_terminal_ws(state, ticket, socket)))
 }
 
 fn take_terminal_ticket(
@@ -207,7 +213,9 @@ fn select_terminal_container(
         .find(|c| c.state == "running" && (c.kind == "sandbox" || c.container_id == sandbox_id))
         .or_else(|| containers.iter().find(|c| c.state == "running"))
         .map(|c| c.container_id.clone())
-        .ok_or_else(|| AppError::Conflict("no running container found".to_string()))
+        .ok_or_else(|| {
+            AppError::Conflict("no running container available for terminal".to_string())
+        })
 }
 
 fn prune_expired_tickets(state: &AppState) {
@@ -255,7 +263,31 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
         }
     };
 
-    let upstream = match connect_async(upstream_url.as_str()).await {
+    let upstream_request = match build_cubemaster_terminal_request(&upstream_url) {
+        Ok(request) => request,
+        Err(err) => {
+            tracing::error!(error = %err, url = %upstream_url, "failed to build CubeMaster terminal websocket request");
+            send_terminal_ws_error(
+                &mut socket,
+                &session_id,
+                "failed to build terminal upstream request",
+            )
+            .await;
+            log_terminal_access(
+                &state,
+                "terminal.closed",
+                &sandbox_id,
+                &container_id,
+                &session_id,
+                &operator,
+                Some("upstream_request_error"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let upstream = match connect_async(upstream_request).await {
         Ok((stream, _)) => stream,
         Err(err) => {
             tracing::error!(error = %err, url = %upstream_url, "failed to connect CubeMaster terminal websocket");
@@ -405,6 +437,33 @@ fn build_cubemaster_terminal_url(
         }
     }
     Ok(url)
+}
+
+fn build_cubemaster_terminal_request(
+    url: &reqwest::Url,
+) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut request = url.as_str().into_client_request()?;
+    let origin = build_cubemaster_terminal_origin(url)?;
+    request
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_str(&origin)?);
+    Ok(request)
+}
+
+fn build_cubemaster_terminal_origin(url: &reqwest::Url) -> anyhow::Result<String> {
+    let scheme = match url.scheme() {
+        "wss" => "https",
+        "ws" => "http",
+        other => anyhow::bail!("invalid terminal websocket scheme: {}", other),
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("terminal websocket URL is missing host"))?;
+    let host = match url.port() {
+        Some(port) => format!("{}:{}", host, port),
+        None => host.to_string(),
+    };
+    Ok(format!("{}://{}", scheme, host))
 }
 
 async fn authorize_terminal_request(
@@ -588,6 +647,21 @@ mod tests {
     }
 
     #[test]
+    fn select_terminal_container_rejects_without_running_container() {
+        let containers = vec![
+            container("sandbox-1", "sandbox", "paused"),
+            container("sidecar", "helper", "stopped"),
+        ];
+
+        let err = select_terminal_container("sandbox-1", &containers, None)
+            .expect_err("non-running containers should be rejected");
+
+        assert!(
+            matches!(err, AppError::Conflict(message) if message == "no running container available for terminal")
+        );
+    }
+
+    #[test]
     fn select_terminal_container_rejects_missing_requested_container() {
         let containers = vec![container("sandbox-1", "sandbox", "running")];
 
@@ -663,6 +737,22 @@ mod tests {
             Some("subject-1")
         );
         assert!(terminal_operator_from_body(r#"{"ignored":"value"}"#).is_none());
+    }
+
+    #[test]
+    fn build_cubemaster_terminal_request_sets_matching_origin() {
+        let url = reqwest::Url::parse("ws://127.0.0.1:8089/cube/sandbox/terminal")
+            .expect("URL should parse");
+
+        let request = build_cubemaster_terminal_request(&url).expect("request should be built");
+
+        assert_eq!(
+            request
+                .headers()
+                .get("Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8089")
+        );
     }
 
     #[test]

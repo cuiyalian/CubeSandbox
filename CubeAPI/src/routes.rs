@@ -164,6 +164,9 @@ fn build_terminal_routes(state: &AppState) -> Router<AppState> {
         )
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit));
 
+    // The session endpoint performs terminal-specific WebUI/API credential
+    // authorization and is rate-limited here. The WebSocket endpoint only
+    // accepts a short-lived one-time ticket, so it cannot use unified_auth.
     Router::new().merge(session_route).route(
         "/sandboxes/:sandboxID/terminal/ws",
         get(terminal::terminal_ws),

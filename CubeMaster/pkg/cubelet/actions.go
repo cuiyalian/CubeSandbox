@@ -211,11 +211,18 @@ func Exec(ctx context.Context, calleeEp string,
 
 type TerminalStream struct {
 	cubebox.CubeboxMgr_TerminalClient
-	close func() error
+	close  func() error
+	cancel context.CancelFunc
 }
 
 func (s *TerminalStream) Close() error {
-	if s == nil || s.close == nil {
+	if s == nil {
+		return nil
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.close == nil {
 		return nil
 	}
 	return s.close()
@@ -227,13 +234,31 @@ func Terminal(ctx context.Context, calleeEp string) (*TerminalStream, error) {
 		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
 	}
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	stream, err := c.Terminal(ctx)
+	streamCtx, cancel := context.WithCancel(ctx)
+	openTimeout := time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec) * time.Second
+	if openTimeout <= 0 {
+		openTimeout = 10 * time.Second
+	}
+	openDone := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(openTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-openDone:
+		}
+	}()
+	stream, err := c.Terminal(streamCtx)
+	close(openDone)
 	if err != nil {
+		cancel()
 		_ = conn.Close()
 		return nil, err
 	}
 	return &TerminalStream{
 		CubeboxMgr_TerminalClient: stream,
 		close:                     conn.Close,
+		cancel:                    cancel,
 	}, nil
 }
