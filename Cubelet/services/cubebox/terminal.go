@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 )
 
 var terminalIdleTimeout = 15 * time.Minute
+var terminalCloseGraceTimeout = 5 * time.Second
 
 type terminalStreamSender interface {
 	Send(*cubeboxv1.TerminalFrame) error
@@ -70,7 +72,7 @@ func terminalMarkActive(lastActive *int64) {
 }
 
 func terminalIdleExpired(lastActive int64, now time.Time, timeout time.Duration) bool {
-	return now.Sub(time.Unix(0, lastActive)) > timeout
+	return now.Sub(time.Unix(0, lastActive)) >= timeout
 }
 
 func terminalFrameRefreshesIdle(frame *cubeboxv1.TerminalFrame) bool {
@@ -82,9 +84,25 @@ func terminalStreamClosedCleanly(err error) bool {
 }
 
 func terminalSend(stream terminalStreamSender, sendMu *sync.Mutex, frame *cubeboxv1.TerminalFrame) error {
-	sendMu.Lock()
-	defer sendMu.Unlock()
+	if sendMu != nil {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+	}
 	return stream.Send(frame)
+}
+
+func terminalTrySendErr(errCh chan<- error, err error) {
+	select {
+	case errCh <- err:
+	default:
+	}
+}
+
+func terminalRecover(ctx context.Context, errCh chan<- error, scope string) func(interface{}) {
+	return func(panicError interface{}) {
+		log.G(ctx).Fatalf("Terminal %s panic info:%s, stack:%s", scope, panicError, string(debug.Stack()))
+		terminalTrySendErr(errCh, fmt.Errorf("terminal %s panic: %v", scope, panicError))
+	}
 }
 
 func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err error) {
@@ -134,14 +152,15 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 
 	if sandboxID == "" || containerID == "" {
 		rspCode = errorcodev1.ErrorCode_InvalidParamFormat
-		_ = terminalSend(stream, &sync.Mutex{}, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "sandbox_id and container_id are required"))
+		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "sandbox_id and container_id are required"))
 		return nil
 	}
 
 	sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_InvalidParamFormat
-		_ = terminalSend(stream, &sync.Mutex{}, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to get sandbox: %v", err)))
+		log.G(ctx).Warnf("terminal get sandbox failed: %v", err)
+		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "sandbox not found"))
 		return nil
 	}
 	if sb.Namespace != "" {
@@ -151,14 +170,16 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	container, err := sb.Get(containerID)
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_InvalidParamFormat
-		_ = terminalSend(stream, &sync.Mutex{}, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("container with id %s not found: %v", containerID, err)))
+		log.G(ctx).Warnf("terminal get container failed: %v", err)
+		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "container not found"))
 		return nil
 	}
 
 	task, err := container.Container.Task(ctx, nil)
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_InvalidParamFormat
-		_ = terminalSend(stream, &sync.Mutex{}, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to get task for container: %v", err)))
+		log.G(ctx).Warnf("terminal get task failed: %v", err)
+		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "container task is not available"))
 		return nil
 	}
 
@@ -172,7 +193,8 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	pspec, err := generateExecProcessSpec(ctx, task, execReq)
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_InvalidParamFormat
-		_ = terminalSend(stream, &sync.Mutex{}, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to generate terminal process spec: %v", err)))
+		log.G(ctx).Warnf("terminal process spec failed: %v", err)
+		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "failed to prepare terminal process"))
 		return nil
 	}
 
@@ -206,39 +228,62 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
 		closeStdin(err)
-		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to exec terminal process: %v", err)))
+		log.G(ctx).Warnf("terminal exec failed: %v", err)
+		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "failed to start terminal shell"))
 		return nil
+	}
+	// containerd does not document Process method concurrency guarantees here;
+	// all terminal process calls below go through these closures.
+	processMu := &sync.Mutex{}
+	processIO := process.IO()
+	closeProcessIO := func() error {
+		processMu.Lock()
+		defer processMu.Unlock()
+		return process.CloseIO(ctx, containerd.WithStdinCloser)
+	}
+	deleteProcess := func() error {
+		processMu.Lock()
+		defer processMu.Unlock()
+		_, err := process.Delete(ctx)
+		return err
+	}
+	resizeProcess := func(cols, rows uint32) error {
+		processMu.Lock()
+		defer processMu.Unlock()
+		return process.Resize(ctx, cols, rows)
 	}
 	var waitIOOnce sync.Once
 	waitIO := func() {
 		waitIOOnce.Do(func() {
-			if process.IO() != nil {
-				process.IO().Wait()
+			if processIO != nil {
+				processIO.Wait()
 			}
 		})
 	}
 	defer func() {
 		closeStdin(io.EOF)
-		_ = process.CloseIO(ctx, containerd.WithStdinCloser)
-		_, _ = process.Delete(ctx)
+		_ = closeProcessIO()
+		_ = deleteProcess()
 		waitIO()
 	}()
 
 	statusC, err := process.Wait(ctx)
 	if err != nil {
 		rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
-		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to wait terminal process: %v", err)))
+		log.G(ctx).Warnf("terminal wait setup failed: %v", err)
+		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "failed to monitor terminal shell"))
 		return nil
 	}
 
 	if err := process.Start(ctx); err != nil {
 		rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
-		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, fmt.Sprintf("failed to start terminal process: %v", err)))
+		log.G(ctx).Warnf("terminal start failed: %v", err)
+		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "failed to start terminal shell"))
 		return nil
 	}
 
 	if initFrame.GetRows() > 0 && initFrame.GetCols() > 0 {
-		_ = process.Resize(ctx, initFrame.GetCols(), initFrame.GetRows())
+		_ = resizeProcess(initFrame.GetCols(), initFrame.GetRows())
 	}
 	if err := terminalSend(stream, sendMu, &cubeboxv1.TerminalFrame{
 		Type:        cubeboxv1.TerminalFrame_STATUS,
@@ -253,8 +298,15 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	}
 
 	done := make(chan struct{})
+	closeRequested := make(chan struct{})
+	var closeRequestedOnce sync.Once
+	markCloseRequested := func() {
+		closeRequestedOnce.Do(func() {
+			close(closeRequested)
+		})
+	}
 	errCh := make(chan error, 2)
-	go func() {
+	recov.GoWithRecover(func() {
 		defer close(done)
 		status, ok := <-statusC
 		if !ok {
@@ -266,7 +318,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			return
 		}
 		closeStdin(io.EOF)
-		_ = process.CloseIO(ctx, containerd.WithStdinCloser)
+		_ = closeProcessIO()
 		waitIO()
 		_ = terminalSend(stream, sendMu, &cubeboxv1.TerminalFrame{
 			Type:        cubeboxv1.TerminalFrame_EXIT,
@@ -276,17 +328,18 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			ContainerId: containerID,
 			ExitCode:    int32(code),
 		})
-	}()
+	}, terminalRecover(ctx, errCh, "process watcher"))
 
-	go func() {
+	recov.GoWithRecover(func() {
 		for {
 			frame, recvErr := stream.Recv()
 			if recvErr != nil {
 				closeStdin(recvErr)
-				_ = process.CloseIO(ctx, containerd.WithStdinCloser)
+				_ = closeProcessIO()
 				if !terminalStreamClosedCleanly(recvErr) {
 					errCh <- recvErr
 				}
+				markCloseRequested()
 				return
 			}
 			switch frame.GetType() {
@@ -302,7 +355,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 				}
 			case cubeboxv1.TerminalFrame_RESIZE:
 				if frame.GetRows() > 0 && frame.GetCols() > 0 {
-					if resizeErr := process.Resize(ctx, frame.GetCols(), frame.GetRows()); resizeErr != nil {
+					if resizeErr := resizeProcess(frame.GetCols(), frame.GetRows()); resizeErr != nil {
 						errCh <- resizeErr
 						return
 					}
@@ -320,11 +373,12 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 				}
 			case cubeboxv1.TerminalFrame_CLOSE:
 				closeStdin(io.EOF)
-				_ = process.CloseIO(ctx, containerd.WithStdinCloser)
+				_ = closeProcessIO()
+				markCloseRequested()
 				return
 			}
 		}
-	}()
+	}, terminalRecover(ctx, errCh, "stream receiver"))
 
 	idleTicker := time.NewTicker(30 * time.Second)
 	defer idleTicker.Stop()
@@ -335,10 +389,39 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			return nil
 		case <-done:
 			return nil
+		case <-closeRequested:
+			graceTimer := time.NewTimer(terminalCloseGraceTimeout)
+			select {
+			case <-done:
+				if !graceTimer.Stop() {
+					<-graceTimer.C
+				}
+				return nil
+			case terminalErr := <-errCh:
+				if !graceTimer.Stop() {
+					<-graceTimer.C
+				}
+				if terminalErr != nil {
+					rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
+					log.G(ctx).Warnf("terminal session failed: %v", terminalErr)
+					_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "terminal session failed"))
+				}
+				return nil
+			case <-ctx.Done():
+				if !graceTimer.Stop() {
+					<-graceTimer.C
+				}
+				rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
+				return nil
+			case <-graceTimer.C:
+				log.G(ctx).Warnf("terminal close grace timeout reached")
+				return nil
+			}
 		case terminalErr := <-errCh:
 			if terminalErr != nil {
 				rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
-				_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, terminalErr.Error()))
+				log.G(ctx).Warnf("terminal session failed: %v", terminalErr)
+				_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "terminal session failed"))
 				return nil
 			}
 		case <-idleTicker.C:

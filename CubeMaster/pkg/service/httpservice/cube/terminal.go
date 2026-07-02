@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -28,7 +29,9 @@ import (
 )
 
 const (
-	terminalContainerRunning = 1
+	terminalContainerRunning      = 1
+	terminalWebsocketReadTimeout  = 90 * time.Second
+	terminalWebsocketWriteTimeout = 30 * time.Second
 )
 
 var terminalUpgrader = websocket.Upgrader{
@@ -40,7 +43,7 @@ var terminalUpgrader = websocket.Upgrader{
 func terminalOriginAllowed(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		return true
+		return false
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.Host == "" {
@@ -114,13 +117,15 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		return
 	}
 	defer conn.Close()
+	writeMu := &sync.Mutex{}
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	terminalStream, err := cubelet.Terminal(streamCtx, cubelet.GetCubeletAddr(hostIP))
 	if err != nil {
 		rt.RetCode = int64(errorcode.ErrorCode_ReqCubeAPIFailed)
-		_ = writeTerminalControl(conn, &sync.Mutex{}, terminalWSControlFrame{Type: "error", Message: err.Error(), SessionID: sessionID})
+		log.G(ctx).Warnf("terminal stream open failed: %v", err)
+		_ = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "error", Message: "failed to open terminal stream", SessionID: sessionID})
 		return
 	}
 	defer terminalStream.Close()
@@ -136,7 +141,8 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		Cols:        cols,
 	}); err != nil {
 		rt.RetCode = int64(errorcode.ErrorCode_ReqCubeAPIFailed)
-		_ = writeTerminalControl(conn, &sync.Mutex{}, terminalWSControlFrame{Type: "error", Message: err.Error(), SessionID: sessionID})
+		log.G(ctx).Warnf("terminal init failed: %v", err)
+		_ = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "error", Message: "failed to initialize terminal stream", SessionID: sessionID})
 		return
 	}
 
@@ -147,12 +153,15 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 	}()
 
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
-	writeMu := &sync.Mutex{}
 	errCh := make(chan error, 2)
 	done := make(chan struct{})
 
-	go bridgeWebsocketToTerminal(conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
+	go bridgeWebsocketToTerminal(streamCtx, conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
 	go bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
+	go func() {
+		<-streamCtx.Done()
+		_ = conn.SetReadDeadline(time.Now())
+	}()
 
 	select {
 	case <-done:
@@ -166,6 +175,8 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 	case <-ctx.Done():
 		closeReason = ctx.Err().Error()
 	}
+	cancel()
+	drainTerminalBridgeErrors(ctx, errCh)
 }
 
 func resolveTerminalTarget(ctx context.Context, requestID, sandboxID, containerID, instanceType string) (*types.SandboxData, *types.ContainerInfo, string, error) {
@@ -188,24 +199,7 @@ func resolveTerminalTarget(ctx context.Context, requestID, sandboxID, containerI
 		return nil, nil, "", fmt.Errorf("sandbox is not running")
 	}
 
-	var selected *types.ContainerInfo
-	for _, c := range target.Containers {
-		if containerID != "" && c.ContainerID == containerID {
-			selected = c
-			break
-		}
-		if containerID == "" && c.Status == terminalContainerRunning && (c.Type == "sandbox" || c.ContainerID == sandboxID) {
-			selected = c
-		}
-	}
-	if selected == nil && containerID == "" {
-		for _, c := range target.Containers {
-			if c.Status == terminalContainerRunning {
-				selected = c
-				break
-			}
-		}
-	}
+	selected := selectTerminalContainer(sandboxID, containerID, target.Containers)
 	if selected == nil {
 		if containerID == "" {
 			return nil, nil, "", fmt.Errorf("no running container found")
@@ -233,8 +227,34 @@ func resolveTerminalTarget(ctx context.Context, requestID, sandboxID, containerI
 	return target, selected, hostIP, nil
 }
 
-func bridgeWebsocketToTerminal(conn *websocket.Conn, stream *cubelet.TerminalStream, requestID, sessionID, sandboxID, containerID string, errCh chan<- error) {
+func selectTerminalContainer(sandboxID, containerID string, containers []*types.ContainerInfo) *types.ContainerInfo {
+	for _, c := range containers {
+		if containerID != "" && c.ContainerID == containerID {
+			return c
+		}
+		if containerID == "" && c.Status == terminalContainerRunning && (c.Type == "sandbox" || c.ContainerID == sandboxID) {
+			return c
+		}
+	}
+	if containerID == "" {
+		for _, c := range containers {
+			if c.Status == terminalContainerRunning {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+func bridgeWebsocketToTerminal(ctx context.Context, conn *websocket.Conn, stream *cubelet.TerminalStream, requestID, sessionID, sandboxID, containerID string, errCh chan<- error) {
 	for {
+		select {
+		case <-ctx.Done():
+			errCh <- ctx.Err()
+			return
+		default:
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(terminalWebsocketReadTimeout))
 		messageType, data, err := conn.ReadMessage()
 		if err != nil {
 			_ = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
@@ -302,18 +322,14 @@ func bridgeTerminalToWebsocket(conn *websocket.Conn, writeMu *sync.Mutex, stream
 		}
 		switch frame.GetType() {
 		case cubebox.TerminalFrame_OUTPUT:
-			writeMu.Lock()
-			err = conn.WriteMessage(websocket.BinaryMessage, frame.GetData())
-			writeMu.Unlock()
+			err = writeTerminalMessage(conn, writeMu, websocket.BinaryMessage, frame.GetData())
 		case cubebox.TerminalFrame_STATUS:
 			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "status", Message: frame.GetMessage(), SessionID: sessionID})
 		case cubebox.TerminalFrame_ERROR:
 			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "error", Message: frame.GetMessage(), SessionID: sessionID})
 		case cubebox.TerminalFrame_EXIT:
 			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "exit", ExitCode: frame.GetExitCode(), SessionID: sessionID})
-			writeMu.Lock()
-			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "terminal exited"))
-			writeMu.Unlock()
+			_ = writeTerminalMessage(conn, writeMu, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "terminal exited"))
 			return
 		case cubebox.TerminalFrame_PONG:
 			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "pong", SessionID: sessionID})
@@ -325,14 +341,32 @@ func bridgeTerminalToWebsocket(conn *websocket.Conn, writeMu *sync.Mutex, stream
 	}
 }
 
+func drainTerminalBridgeErrors(ctx context.Context, errCh <-chan error) {
+	for {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				log.G(ctx).Warnf("terminal bridge secondary error: %v", err)
+			}
+		default:
+			return
+		}
+	}
+}
+
 func writeTerminalControl(conn *websocket.Conn, writeMu *sync.Mutex, frame terminalWSControlFrame) error {
 	data, err := json.Marshal(frame)
 	if err != nil {
 		return err
 	}
+	return writeTerminalMessage(conn, writeMu, websocket.TextMessage, data)
+}
+
+func writeTerminalMessage(conn *websocket.Conn, writeMu *sync.Mutex, messageType int, data []byte) error {
 	writeMu.Lock()
 	defer writeMu.Unlock()
-	return conn.WriteMessage(websocket.TextMessage, data)
+	_ = conn.SetWriteDeadline(time.Now().Add(terminalWebsocketWriteTimeout))
+	return conn.WriteMessage(messageType, data)
 }
 
 func parseTerminalUint32(raw string, fallback uint32) uint32 {

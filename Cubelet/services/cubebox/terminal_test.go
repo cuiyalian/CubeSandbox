@@ -120,7 +120,7 @@ func TestTerminalIdleExpired(t *testing.T) {
 		want       bool
 	}{
 		{name: "active within timeout", lastActive: now.Add(-timeout + time.Second), want: false},
-		{name: "exact timeout boundary", lastActive: now.Add(-timeout), want: false},
+		{name: "exact timeout boundary", lastActive: now.Add(-timeout), want: true},
 		{name: "past timeout", lastActive: now.Add(-timeout - time.Second), want: true},
 	}
 

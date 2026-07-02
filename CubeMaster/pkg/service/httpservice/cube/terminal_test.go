@@ -7,6 +7,8 @@ package cube
 import (
 	"net/http"
 	"testing"
+
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
 func TestTerminalOriginAllowed(t *testing.T) {
@@ -16,7 +18,7 @@ func TestTerminalOriginAllowed(t *testing.T) {
 		origin string
 		want   bool
 	}{
-		{name: "missing origin", host: "127.0.0.1:8089", want: true},
+		{name: "missing origin", host: "127.0.0.1:8089", want: false},
 		{name: "same host", host: "127.0.0.1:8089", origin: "http://127.0.0.1:8089", want: true},
 		{name: "same host different case", host: "LOCALHOST:8089", origin: "http://localhost:8089", want: true},
 		{name: "different port", host: "127.0.0.1:8089", origin: "http://127.0.0.1:12088", want: false},
@@ -62,5 +64,37 @@ func TestParseTerminalUint32(t *testing.T) {
 				t.Fatalf("parseTerminalUint32(%q, %d) = %d, want %d", tt.raw, tt.fallback, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSelectTerminalContainerUsesFirstMatchingContainer(t *testing.T) {
+	containers := []*types.ContainerInfo{
+		{ContainerID: "sandbox-1", Status: terminalContainerRunning, Type: "sandbox"},
+		{ContainerID: "sandbox-1-shadow", Status: terminalContainerRunning, Type: "sandbox"},
+		{ContainerID: "sidecar", Status: terminalContainerRunning, Type: "helper"},
+	}
+
+	selected := selectTerminalContainer("sandbox-1", "", containers)
+
+	if selected == nil || selected.ContainerID != "sandbox-1" {
+		t.Fatalf("selected container = %#v, want sandbox-1", selected)
+	}
+}
+
+func TestSelectTerminalContainerFallbackAndExplicitID(t *testing.T) {
+	containers := []*types.ContainerInfo{
+		{ContainerID: "paused-primary", Status: 0, Type: "sandbox"},
+		{ContainerID: "helper-1", Status: terminalContainerRunning, Type: "helper"},
+		{ContainerID: "helper-2", Status: terminalContainerRunning, Type: "helper"},
+	}
+
+	fallback := selectTerminalContainer("sandbox-1", "", containers)
+	if fallback == nil || fallback.ContainerID != "helper-1" {
+		t.Fatalf("fallback container = %#v, want helper-1", fallback)
+	}
+
+	explicit := selectTerminalContainer("sandbox-1", "helper-2", containers)
+	if explicit == nil || explicit.ContainerID != "helper-2" {
+		t.Fatalf("explicit container = %#v, want helper-2", explicit)
 	}
 }

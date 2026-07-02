@@ -37,7 +37,10 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const socketGenerationRef = useRef(0);
   const pingTimerRef = useRef<number | null>(null);
+  const resizeFrameRef = useRef<number | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
   const [status, setStatus] = useState<TerminalStatus>('idle');
   const [message, setMessage] = useState('');
   const [fontSize, setFontSize] = useState(13);
@@ -62,11 +65,16 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
     }
   }, [defaultContainerID, open]);
 
-  const closeSocket = () => {
+  const clearPingTimer = () => {
     if (pingTimerRef.current != null) {
       window.clearInterval(pingTimerRef.current);
       pingTimerRef.current = null;
     }
+  };
+
+  const closeSocket = () => {
+    socketGenerationRef.current += 1;
+    clearPingTimer();
     const socket = socketRef.current;
     socketRef.current = null;
     if (socket && socket.readyState === WebSocket.OPEN) {
@@ -74,6 +82,17 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
       socket.close();
     } else if (socket) {
       socket.close();
+    }
+  };
+
+  const cancelScheduledResize = () => {
+    if (resizeFrameRef.current != null) {
+      window.cancelAnimationFrame(resizeFrameRef.current);
+      resizeFrameRef.current = null;
+    }
+    if (resizeTimerRef.current != null) {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
     }
   };
 
@@ -88,11 +107,31 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
     }
   };
 
+  const scheduleResize = (delayMs = 100) => {
+    cancelScheduledResize();
+    if (delayMs <= 0) {
+      resizeFrameRef.current = window.requestAnimationFrame(() => {
+        resizeFrameRef.current = null;
+        sendResize();
+      });
+      return;
+    }
+    resizeTimerRef.current = window.setTimeout(() => {
+      resizeTimerRef.current = null;
+      resizeFrameRef.current = window.requestAnimationFrame(() => {
+        resizeFrameRef.current = null;
+        sendResize();
+      });
+    }, delayMs);
+  };
+
   const connect = async () => {
     const term = termRef.current;
     if (!term || !sandboxID) return;
 
     closeSocket();
+    const generation = socketGenerationRef.current + 1;
+    socketGenerationRef.current = generation;
     setStatus('connecting');
     setMessage(t('terminal.status.connecting'));
     term.reset();
@@ -103,16 +142,19 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
         sandboxID,
         containerID ? { containerID } : {}
       );
+      if (socketGenerationRef.current !== generation) return;
       const socket = new WebSocket(toWebSocketURL(session.websocketURL));
       socket.binaryType = 'arraybuffer';
       socketRef.current = socket;
 
       socket.onopen = () => {
+        if (socketGenerationRef.current !== generation) return;
         setStatus('connected');
         setMessage(t('terminal.status.connected'));
-        sendResize();
+        scheduleResize(0);
+        clearPingTimer();
         pingTimerRef.current = window.setInterval(() => {
-          if (socket.readyState === WebSocket.OPEN) {
+          if (socketGenerationRef.current === generation && socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: 'ping' }));
           }
         }, 30_000);
@@ -120,6 +162,7 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
       };
 
       socket.onmessage = (event) => {
+        if (socketGenerationRef.current !== generation) return;
         if (typeof event.data === 'string') {
           handleControlFrame(event.data, term, setStatus, setMessage, tr);
           return;
@@ -128,26 +171,23 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
           term.write(new Uint8Array(event.data));
           return;
         }
-        if (event.data instanceof Blob) {
-          event.data.arrayBuffer().then((buffer) => term.write(new Uint8Array(buffer)));
-        }
       };
 
       socket.onerror = () => {
+        if (socketGenerationRef.current !== generation) return;
         setStatus('error');
         setMessage(t('terminal.status.error'));
       };
 
       socket.onclose = () => {
-        if (pingTimerRef.current != null) {
-          window.clearInterval(pingTimerRef.current);
-          pingTimerRef.current = null;
-        }
+        if (socketGenerationRef.current !== generation) return;
+        clearPingTimer();
         socketRef.current = null;
         setStatus((current) => (current === 'error' ? current : 'closed'));
         setMessage((current) => current || t('terminal.status.closed'));
       };
     } catch (error) {
+      if (socketGenerationRef.current !== generation) return;
       setStatus('error');
       setMessage(error instanceof Error ? error.message : t('terminal.status.error'));
     }
@@ -182,13 +222,14 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
         socket.send(encoder.encode(data));
       }
     });
-    const observer = new ResizeObserver(() => sendResize());
+    const observer = new ResizeObserver(() => scheduleResize());
     observer.observe(terminalHostElement);
-    window.setTimeout(sendResize, 0);
+    scheduleResize(0);
     void connect();
 
     return () => {
       closeSocket();
+      cancelScheduledResize();
       observer.disconnect();
       dataDisposable.dispose();
       term.dispose();
@@ -206,11 +247,11 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
     const term = termRef.current;
     if (!term) return;
     term.options.fontSize = fontSize;
-    window.setTimeout(sendResize, 0);
+    scheduleResize(0);
   }, [fontSize]);
 
   useEffect(() => {
-    if (open) window.setTimeout(sendResize, 80);
+    if (open) scheduleResize(80);
   }, [fullscreen, open]);
 
   const copySelection = async () => {

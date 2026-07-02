@@ -25,6 +25,7 @@ WEB_UI_IMAGE="${WEB_UI_IMAGE:-cube-sandbox-image.tencentcloudcr.com/opensource/o
 WEB_UI_CONTAINER_NAME="${WEB_UI_CONTAINER_NAME:-cube-webui}"
 WEB_UI_HOST_PORT="${WEB_UI_HOST_PORT:-12088}"
 WEB_UI_UPSTREAM="${WEB_UI_UPSTREAM:-http://host.docker.internal:3000}"
+SANDBOX_PROXY_UPSTREAM="${SANDBOX_PROXY_UPSTREAM:-http://host.docker.internal:80}"
 
 ASKPASS_SCRIPT="${WORK_DIR}/.ssh-askpass.sh"
 TMP_DIR="${WORK_DIR}/webui-sync"
@@ -66,6 +67,7 @@ Environment overrides:
   WEB_SYNC_BUILD        default: ${WEB_SYNC_BUILD} (set 0 to skip npm build)
   WEB_UI_HOST_PORT      default: ${WEB_UI_HOST_PORT}
   WEB_UI_UPSTREAM       default: ${WEB_UI_UPSTREAM}
+  SANDBOX_PROXY_UPSTREAM default: ${SANDBOX_PROXY_UPSTREAM}
   WEB_UI_IMAGE          default: ${WEB_UI_IMAGE}
   WEB_UI_CONTAINER_NAME default: ${WEB_UI_CONTAINER_NAME}
   SSH_HOST, SSH_PORT    default: ${SSH_HOST}:${SSH_PORT}
@@ -171,6 +173,7 @@ cp "${REPO_ROOT}/deploy/one-click/webui/docker-compose.yaml.template" "${TMP_DIR
 
 sed \
   -e "s#__WEB_UI_UPSTREAM__#$(escape_sed "${WEB_UI_UPSTREAM}")#g" \
+  -e "s#__SANDBOX_PROXY_UPSTREAM__#$(escape_sed "${SANDBOX_PROXY_UPSTREAM}")#g" \
   "${TMP_DIR}/nginx.conf" > "${TMP_DIR}/nginx.generated.conf"
 
 sed \
