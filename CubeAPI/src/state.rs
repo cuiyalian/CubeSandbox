@@ -6,9 +6,21 @@ use crate::cubemaster::CubeMasterClient;
 use crate::db::AgentHubStore;
 use crate::logging::ArcLogger;
 use crate::services::AppServices;
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct TerminalTicket {
+    pub sandbox_id: String,
+    pub container_id: Option<String>,
+    pub session_id: String,
+    pub request_id: String,
+    pub operator: String,
+    pub expires_at: DateTime<Utc>,
+}
 
 /// Shared application state passed to every handler via Axum's `State` extractor.
 /// All fields must be cheap to clone (Arc / DashMap / etc.) — Axum clones State
@@ -32,6 +44,10 @@ pub struct AppState {
 
     /// Optional database-backed AgentHub instance store.
     pub agenthub_store: Option<AgentHubStore>,
+
+    /// Short-lived, one-time Web Terminal tickets. Tickets authorize WebSocket
+    /// upgrade without exposing API keys or WebUI session tokens in the URL.
+    pub terminal_tickets: Arc<DashMap<String, TerminalTicket>>,
 }
 
 impl AppState {
@@ -73,6 +89,7 @@ impl AppState {
             logger,
             config: Arc::new(config),
             agenthub_store,
+            terminal_tickets: Arc::new(DashMap::new()),
         }
     }
 }

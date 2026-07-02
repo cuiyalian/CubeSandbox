@@ -18,7 +18,9 @@ use tower_http::{
 };
 
 use crate::{
-    handlers::{agenthub, auth, cluster, config, health, sandboxes, snapshots, store, templates},
+    handlers::{
+        agenthub, auth, cluster, config, health, sandboxes, snapshots, store, templates, terminal,
+    },
     middleware::{auth::unified_auth, rate_limit::rate_limit},
     state::AppState,
 };
@@ -85,6 +87,7 @@ fn build_cubeapi_router(state: &AppState, auth_configured: bool) -> Router<AppSt
         .route("/health", get(health::health))
         .merge(build_auth_routes(state))
         .merge(build_sandbox_routes(state, auth_configured))
+        .merge(build_terminal_routes())
         .merge(build_template_routes(state, auth_configured))
         .merge(build_cluster_routes(state, auth_configured))
         .merge(build_agenthub_routes(state, auth_configured))
@@ -151,6 +154,18 @@ fn build_sandbox_routes(state: &AppState, auth_configured: bool) -> Router<AppSt
         .route("/snapshots", get(snapshots::list_snapshots));
 
     with_auth_and_rate_limit(routes, state, auth_configured)
+}
+
+fn build_terminal_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sandboxes/:sandboxID/terminal/sessions",
+            post(terminal::create_terminal_session),
+        )
+        .route(
+            "/sandboxes/:sandboxID/terminal/ws",
+            get(terminal::terminal_ws),
+        )
 }
 
 /// Sandbox-rooted routes that must run on the long (240 s) budget.  Snapshot

@@ -871,6 +871,30 @@ impl Container {
         Ok(())
     }
 
+    pub async fn resize_pty(&mut self, exec_id: &String, width: u32, height: u32) -> Result<()> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| Error::Other("agent client is not connected".to_string()))?
+            .lock()
+            .await;
+
+        client
+            .tty_win_resize(
+                self.ctx.clone(),
+                &agent::TtyWinResizeRequest {
+                    container_id: self.id.clone(),
+                    exec_id: exec_id.clone(),
+                    row: height,
+                    column: width,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| Error::Other(format!("resize execid:{} failed:{}", exec_id, e)))?;
+        Ok(())
+    }
+
     pub async fn destroy_exec(&mut self, exec_id: &String) -> CResult<(u32, DateTime<Utc>)> {
         let mut exit_code = 255;
         let mut exit_tm = Utc::now();

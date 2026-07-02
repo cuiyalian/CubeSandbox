@@ -558,8 +558,23 @@ impl Task for TaskService {
     async fn resize_pty(
         &self,
         _ctx: &TtrpcContext,
-        _req: api::ResizePtyRequest,
+        req: api::ResizePtyRequest,
     ) -> TtrpcResult<api::Empty> {
+        let sb = self.sandbox.lock().await;
+        sb.resize_exec_pty(&req.id, &req.exec_id, req.width, req.height)
+            .await
+            .map_err(|e| {
+                errf!(
+                    self.log,
+                    "resize pty failed, id:{}, exec_id:{}, width:{}, height:{}, err:{}",
+                    req.id,
+                    req.exec_id,
+                    req.width,
+                    req.height,
+                    e
+                );
+                e
+            })?;
         Ok(api::Empty::default())
     }
 

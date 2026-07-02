@@ -46,7 +46,7 @@ Everything lives behind the 11 icons in the left rail. Hover any icon to see its
 It shows everything important in one screen and refreshes automatically.
 :::
 
-## 3. Three things you'll do first
+## 3. Four things you'll do first
 
 ### 3.1 Check that the cluster is healthy
 
@@ -67,7 +67,22 @@ If any number is red, click into **Nodes** to see which host is unhappy.
 
 To stop a sandbox, go to **Sandboxes**, find the row, and click the pause / kill button on the right.
 
-### 3.3 Configure the API key (only if auth is enabled)
+### 3.3 Open a terminal
+
+On a running sandbox detail page, click **Open Terminal** to start an interactive shell in the browser.
+
+- The button is enabled only when the sandbox is `running`. If a sandbox has multiple containers, choose the running container you want to enter.
+- The terminal starts a new `/bin/sh` process inside the selected container. If the image does not contain `/bin/sh`, the panel shows a clear error from the backend.
+- Resize events are forwarded to the PTY, so tools such as `top`, `vim`, and `stty size` see the browser terminal dimensions.
+- Reconnect creates a new shell session. It does not restore the previous PTY process or command state.
+- Idle sessions close after 15 minutes without terminal input/output. The browser sends keepalive pings every 30 seconds while connected.
+- Known limitation: in some minimal guest images, the `tty` command may print `not a tty` because the PTY slave path cannot be resolved back through the container's `/dev/pts` mount. The session is still attached to a real PTY; use `test -t 0`, `stty size`, or a full-screen program such as `top` to verify TTY behavior.
+
+Security boundaries are unchanged: the terminal runs with the selected container's existing user, environment, cwd, filesystem, and network policy. It does not bypass sandbox egress restrictions or expose host access. The control plane audits terminal access metadata (`terminal.opened` and `terminal.closed`: operator, sandbox ID, container ID, session ID, remote address, time, close reason) but does not record command contents.
+
+When API authentication is enabled, the browser first requests a 60-second, one-time terminal ticket through `/cubeapi/v1/sandboxes/{sandboxID}/terminal/sessions`. The WebSocket URL carries only that short-lived ticket, not your API key or WebUI session token.
+
+### 3.4 Configure the API key (only if auth is enabled)
 
 If your deployment has authentication turned on, the Dashboard needs an API key before any request will succeed.
 

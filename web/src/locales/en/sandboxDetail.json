@@ -25,7 +25,30 @@
   "actions": {
     "resume": "Resume",
     "pause": "Pause",
-    "kill": "Kill"
+    "kill": "Kill",
+    "terminal": "Open Terminal"
+  },
+  "terminal": {
+    "title": "Terminal · {{sandboxID}}",
+    "description": "Interactive shell for this sandbox.",
+    "unavailable": "Terminal is available only while the sandbox and a container are running.",
+    "actions": {
+      "close": "Close",
+      "copy": "Copy selection",
+      "reconnect": "Reconnect",
+      "fullscreen": "Fullscreen",
+      "exitFullscreen": "Exit fullscreen",
+      "increaseFont": "Increase font size",
+      "decreaseFont": "Decrease font size"
+    },
+    "status": {
+      "idle": "Idle",
+      "connecting": "Connecting",
+      "connected": "Connected",
+      "closed": "Closed",
+      "error": "Connection failed",
+      "exited": "Exited with code {{code}}"
+    }
   },
   "errors": {
     "unknown": "Unknown error",

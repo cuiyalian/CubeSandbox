@@ -156,6 +156,19 @@ pub struct SandboxVolumeMount {
     pub path: String,
 }
 
+/// Container metadata surfaced on sandbox detail for WebUI terminal selection.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SandboxContainer {
+    #[serde(rename = "containerID")]
+    pub container_id: String,
+    pub name: String,
+    pub status: i32,
+    pub state: String,
+    pub image: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 // ─── Sandbox — create request ──────────────────────────────────────────────
 
 /// Request body for POST /sandboxes
@@ -314,6 +327,27 @@ pub struct SandboxDetail {
     pub state: SandboxState,
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<SandboxContainer>,
+}
+
+/// Request body for POST /sandboxes/{sandboxID}/terminal/sessions.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TerminalSessionRequest {
+    #[serde(rename = "containerID", skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+}
+
+/// Response for POST /sandboxes/{sandboxID}/terminal/sessions.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TerminalSessionResponse {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub ticket: String,
+    #[serde(rename = "websocketURL")]
+    pub websocket_url: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: DateTime<Utc>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────

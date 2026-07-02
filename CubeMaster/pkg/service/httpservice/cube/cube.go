@@ -29,6 +29,7 @@ const (
 	SandboxRefreshAction           = "/sandbox/refresh"
 	SandboxCommitAction            = "/sandbox/commit"
 	SandboxRollbackAction          = "/sandbox/rollback"
+	SandboxTerminalAction          = "/sandbox/terminal"
 	SnapshotAction                 = "/snapshot"
 	SnapshotStorageAction          = "/snapshot/storage"
 	OperationAction                = "/operation"
@@ -78,6 +79,9 @@ func HttpHandler(w http.ResponseWriter, r *http.Request) {
 		rsp = handleInfoAction(w, r, rt)
 	case r.URL.Path == actionURI(SandboxExecAction):
 		rsp = handleExecAction(w, r, rt)
+	case r.URL.Path == actionURI(SandboxTerminalAction):
+		handleTerminalAction(w, r, rt)
+		return
 	case r.URL.Path == actionURI(SandboxLogsAction):
 		rsp = handleSandboxLogsAction(w, r, rt)
 	case r.URL.Path == actionURI(SandboxUpdateAction):

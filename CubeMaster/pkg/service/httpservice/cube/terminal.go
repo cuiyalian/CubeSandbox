@@ -1,0 +1,350 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package cube
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/api/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/cubelog"
+)
+
+const (
+	terminalContainerRunning = 1
+)
+
+var terminalUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin: func(r *http.Request) bool {
+		return true
+	},
+}
+
+type terminalWSControlFrame struct {
+	Type      string `json:"type"`
+	Rows      uint32 `json:"rows,omitempty"`
+	Cols      uint32 `json:"cols,omitempty"`
+	Message   string `json:"message,omitempty"`
+	ExitCode  int32  `json:"exitCode,omitempty"`
+	SessionID string `json:"sessionID,omitempty"`
+}
+
+func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.RequestTrace) {
+	if r.Method != http.MethodGet {
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	query := r.URL.Query()
+	requestID := strings.TrimSpace(query.Get("request_id"))
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+	sandboxID := strings.TrimSpace(query.Get("sandbox_id"))
+	containerID := strings.TrimSpace(query.Get("container_id"))
+	sessionID := strings.TrimSpace(query.Get("session_id"))
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
+	instanceType := strings.TrimSpace(query.Get("instance_type"))
+	if instanceType == "" {
+		instanceType = cubebox.InstanceType_cubebox.String()
+	}
+	rows := parseTerminalUint32(query.Get("rows"), 24)
+	cols := parseTerminalUint32(query.Get("cols"), 80)
+
+	rt.RequestID = requestID
+	rt.InstanceID = sandboxID
+	rt.ContainerID = containerID
+	rt.InstanceType = instanceType
+	ctx := log.WithLogger(r.Context(), log.G(r.Context()).WithFields(map[string]any{
+		"RequestId":    requestID,
+		"InstanceId":   sandboxID,
+		"ContainerId":  containerID,
+		"SessionId":    sessionID,
+		"InstanceType": instanceType,
+	}))
+
+	if sandboxID == "" {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+		http.Error(w, "sandbox_id is required", http.StatusBadRequest)
+		return
+	}
+
+	_, container, hostIP, err := resolveTerminalTarget(ctx, requestID, sandboxID, containerID, instanceType)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	containerID = container.ContainerID
+	rt.ContainerID = containerID
+
+	conn, err := terminalUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_ReqCubeAPIFailed)
+		return
+	}
+	defer conn.Close()
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	terminalStream, err := cubelet.Terminal(streamCtx, cubelet.GetCubeletAddr(hostIP))
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_ReqCubeAPIFailed)
+		_ = writeTerminalControl(conn, &sync.Mutex{}, terminalWSControlFrame{Type: "error", Message: err.Error(), SessionID: sessionID})
+		return
+	}
+	defer terminalStream.Close()
+	defer terminalStream.CloseSend()
+
+	if err := terminalStream.Send(&cubebox.TerminalFrame{
+		Type:        cubebox.TerminalFrame_INIT,
+		RequestID:   requestID,
+		SandboxId:   sandboxID,
+		ContainerId: containerID,
+		SessionId:   sessionID,
+		Rows:        rows,
+		Cols:        cols,
+	}); err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_ReqCubeAPIFailed)
+		_ = writeTerminalControl(conn, &sync.Mutex{}, terminalWSControlFrame{Type: "error", Message: err.Error(), SessionID: sessionID})
+		return
+	}
+
+	logTerminalAudit(ctx, "terminal.opened", requestID, sessionID, sandboxID, containerID, r.RemoteAddr, "")
+	closeReason := "normal"
+	defer func() {
+		logTerminalAudit(ctx, "terminal.closed", requestID, sessionID, sandboxID, containerID, r.RemoteAddr, closeReason)
+	}()
+
+	rt.RetCode = int64(errorcode.ErrorCode_Success)
+	writeMu := &sync.Mutex{}
+	errCh := make(chan error, 2)
+	done := make(chan struct{})
+
+	go bridgeWebsocketToTerminal(conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
+	go bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
+
+	select {
+	case <-done:
+	case err := <-errCh:
+		if err != nil {
+			closeReason = err.Error()
+			log.G(ctx).Warnf("terminal bridge closed: %v", err)
+		} else {
+			closeReason = "client_closed"
+		}
+	case <-ctx.Done():
+		closeReason = ctx.Err().Error()
+	}
+}
+
+func resolveTerminalTarget(ctx context.Context, requestID, sandboxID, containerID, instanceType string) (*types.SandboxData, *types.ContainerInfo, string, error) {
+	info := sandbox.SandboxInfo(ctx, &types.GetCubeSandboxReq{
+		RequestID:    requestID,
+		SandboxID:    sandboxID,
+		InstanceType: instanceType,
+	})
+	if info == nil || info.Ret == nil {
+		return nil, nil, "", fmt.Errorf("sandbox lookup failed")
+	}
+	if info.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		return nil, nil, "", fmt.Errorf("%s", info.Ret.RetMsg)
+	}
+	if len(info.Data) == 0 {
+		return nil, nil, "", fmt.Errorf("sandbox not found")
+	}
+	target := info.Data[0]
+	if target.Status != terminalContainerRunning {
+		return nil, nil, "", fmt.Errorf("sandbox is not running")
+	}
+
+	var selected *types.ContainerInfo
+	for _, c := range target.Containers {
+		if containerID != "" && c.ContainerID == containerID {
+			selected = c
+			break
+		}
+		if containerID == "" && c.Status == terminalContainerRunning && (c.Type == "sandbox" || c.ContainerID == sandboxID) {
+			selected = c
+		}
+	}
+	if selected == nil && containerID == "" {
+		for _, c := range target.Containers {
+			if c.Status == terminalContainerRunning {
+				selected = c
+				break
+			}
+		}
+	}
+	if selected == nil {
+		if containerID == "" {
+			return nil, nil, "", fmt.Errorf("no running container found")
+		}
+		return nil, nil, "", fmt.Errorf("container %s not found", containerID)
+	}
+	if selected.Status != terminalContainerRunning {
+		return nil, nil, "", fmt.Errorf("container %s is not running", selected.ContainerID)
+	}
+
+	hostIP := strings.TrimSpace(target.HostIP)
+	if hostIP == "" {
+		if cache := localcache.GetSandboxCache(sandboxID); cache != nil {
+			hostIP = cache.HostIP
+		}
+	}
+	if hostIP == "" {
+		if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok {
+			hostIP = proxyMap.HostIP
+		}
+	}
+	if hostIP == "" {
+		return nil, nil, "", fmt.Errorf("sandbox host ip is empty")
+	}
+	return target, selected, hostIP, nil
+}
+
+func bridgeWebsocketToTerminal(conn *websocket.Conn, stream *cubelet.TerminalStream, requestID, sessionID, sandboxID, containerID string, errCh chan<- error) {
+	for {
+		messageType, data, err := conn.ReadMessage()
+		if err != nil {
+			_ = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+			errCh <- err
+			return
+		}
+		switch messageType {
+		case websocket.BinaryMessage:
+			if err := stream.Send(&cubebox.TerminalFrame{
+				Type:        cubebox.TerminalFrame_INPUT,
+				RequestID:   requestID,
+				SessionId:   sessionID,
+				SandboxId:   sandboxID,
+				ContainerId: containerID,
+				Data:        data,
+			}); err != nil {
+				errCh <- err
+				return
+			}
+		case websocket.TextMessage:
+			var frame terminalWSControlFrame
+			if err := json.Unmarshal(data, &frame); err != nil {
+				continue
+			}
+			switch strings.ToLower(frame.Type) {
+			case "resize":
+				if frame.Rows > 0 && frame.Cols > 0 {
+					err = stream.Send(&cubebox.TerminalFrame{
+						Type:        cubebox.TerminalFrame_RESIZE,
+						RequestID:   requestID,
+						SessionId:   sessionID,
+						SandboxId:   sandboxID,
+						ContainerId: containerID,
+						Rows:        frame.Rows,
+						Cols:        frame.Cols,
+					})
+				}
+			case "ping":
+				err = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_PING, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+			case "close":
+				err = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+				errCh <- err
+				return
+			}
+			if err != nil {
+				errCh <- err
+				return
+			}
+		case websocket.CloseMessage:
+			_ = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+			errCh <- nil
+			return
+		}
+	}
+}
+
+func bridgeTerminalToWebsocket(conn *websocket.Conn, writeMu *sync.Mutex, stream *cubelet.TerminalStream, sessionID string, errCh chan<- error, done chan<- struct{}) {
+	defer close(done)
+	for {
+		frame, err := stream.Recv()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		switch frame.GetType() {
+		case cubebox.TerminalFrame_OUTPUT:
+			writeMu.Lock()
+			err = conn.WriteMessage(websocket.BinaryMessage, frame.GetData())
+			writeMu.Unlock()
+		case cubebox.TerminalFrame_STATUS:
+			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "status", Message: frame.GetMessage(), SessionID: sessionID})
+		case cubebox.TerminalFrame_ERROR:
+			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "error", Message: frame.GetMessage(), SessionID: sessionID})
+		case cubebox.TerminalFrame_EXIT:
+			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "exit", ExitCode: frame.GetExitCode(), SessionID: sessionID})
+			writeMu.Lock()
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "terminal exited"))
+			writeMu.Unlock()
+			return
+		case cubebox.TerminalFrame_PONG:
+			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "pong", SessionID: sessionID})
+		}
+		if err != nil {
+			errCh <- err
+			return
+		}
+	}
+}
+
+func writeTerminalControl(conn *websocket.Conn, writeMu *sync.Mutex, frame terminalWSControlFrame) error {
+	data, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	return conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func parseTerminalUint32(raw string, fallback uint32) uint32 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || v == 0 {
+		return fallback
+	}
+	return uint32(v)
+}
+
+func logTerminalAudit(ctx context.Context, event, requestID, sessionID, sandboxID, containerID, remoteAddr, reason string) {
+	log.G(ctx).WithFields(map[string]any{
+		"event":        event,
+		"RequestId":    requestID,
+		"SessionId":    sessionID,
+		"SandboxID":    sandboxID,
+		"ContainerID":  containerID,
+		"Operator":     constants.GetUA(ctx),
+		"RemoteAddr":   remoteAddr,
+		"CloseReason":  reason,
+		"audit_schema": "terminal.access.v1",
+	}).Info(event)
+}

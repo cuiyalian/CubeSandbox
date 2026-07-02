@@ -19,7 +19,29 @@ export type ComponentVersionDto = components['schemas']['ComponentVersionView'];
 
 export interface RunningSandbox extends ListedSandboxDto {}
 
-export interface SandboxDetail extends SandboxDetailDto {}
+export interface SandboxContainer {
+  containerID: string;
+  name: string;
+  status: number;
+  state: string;
+  image: string;
+  type: string;
+}
+
+export interface SandboxDetail extends SandboxDetailDto {
+  containers?: SandboxContainer[];
+}
+
+export interface TerminalSessionRequest {
+  containerID?: string;
+}
+
+export interface TerminalSessionResponse {
+  sessionID: string;
+  ticket: string;
+  websocketURL: string;
+  expiresAt: string;
+}
 
 export interface TemplateSummary {
   templateID: string;
@@ -203,6 +225,11 @@ export const sandboxApi = {
     api<void>(`/sandboxes/${id}/timeout`, { method: 'POST', body: JSON.stringify({ timeout: seconds }) }),
   logs: (id: string, params?: { cursor?: number; limit?: number; direction?: string }) =>
     api<SandboxLogsDto>(`/v2/sandboxes/${id}/logs`, { params }),
+  createTerminalSession: (id: string, body: TerminalSessionRequest = {}) =>
+    api<TerminalSessionResponse>(`/sandboxes/${id}/terminal/sessions`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   create: (body: {
     templateID: string;
     metadata?: Record<string, string>;

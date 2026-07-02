@@ -25,7 +25,30 @@
   "actions": {
     "resume": "恢复",
     "pause": "暂停",
-    "kill": "终止"
+    "kill": "终止",
+    "terminal": "打开终端"
+  },
+  "terminal": {
+    "title": "终端 · {{sandboxID}}",
+    "description": "该沙箱的交互式 shell。",
+    "unavailable": "仅运行中的沙箱和容器可以打开终端。",
+    "actions": {
+      "close": "关闭",
+      "copy": "复制选区",
+      "reconnect": "重连",
+      "fullscreen": "全屏",
+      "exitFullscreen": "退出全屏",
+      "increaseFont": "增大字号",
+      "decreaseFont": "减小字号"
+    },
+    "status": {
+      "idle": "空闲",
+      "connecting": "连接中",
+      "connected": "已连接",
+      "closed": "已断开",
+      "error": "连接失败",
+      "exited": "已退出, 退出码 {{code}}"
+    }
   },
   "errors": {
     "unknown": "未知错误",

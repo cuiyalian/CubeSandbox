@@ -1,0 +1,170 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package cubebox
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	cubeboxv1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
+)
+
+type fakeTerminalSender struct {
+	err    error
+	frames []*cubeboxv1.TerminalFrame
+}
+
+func (s *fakeTerminalSender) Send(frame *cubeboxv1.TerminalFrame) error {
+	s.frames = append(s.frames, frame)
+	return s.err
+}
+
+func TestTerminalOutputWriterCopiesDataAndSetsMetadata(t *testing.T) {
+	sender := &fakeTerminalSender{}
+	var lastActive int64 = 1
+	writer := &terminalOutputWriter{
+		stream:      sender,
+		sendMu:      &sync.Mutex{},
+		lastActive:  &lastActive,
+		requestID:   "req-1",
+		sessionID:   "session-1",
+		sandboxID:   "sandbox-1",
+		containerID: "container-1",
+	}
+
+	data := []byte("hello")
+	n, err := writer.Write(data)
+	if err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if n != len(data) {
+		t.Fatalf("Write() bytes = %d, want %d", n, len(data))
+	}
+	data[0] = 'x'
+
+	if len(sender.frames) != 1 {
+		t.Fatalf("sent frames = %d, want 1", len(sender.frames))
+	}
+	frame := sender.frames[0]
+	if frame.GetType() != cubeboxv1.TerminalFrame_OUTPUT {
+		t.Fatalf("frame type = %v, want OUTPUT", frame.GetType())
+	}
+	if frame.GetRequestID() != "req-1" || frame.GetSessionId() != "session-1" || frame.GetSandboxId() != "sandbox-1" || frame.GetContainerId() != "container-1" {
+		t.Fatalf("frame metadata mismatch: %+v", frame)
+	}
+	if string(frame.GetData()) != "hello" {
+		t.Fatalf("frame data = %q, want %q", string(frame.GetData()), "hello")
+	}
+	if atomic.LoadInt64(&lastActive) <= 1 {
+		t.Fatalf("lastActive was not updated")
+	}
+}
+
+func TestTerminalOutputWriterHandlesEmptyAndSendError(t *testing.T) {
+	sender := &fakeTerminalSender{}
+	var lastActive int64
+	writer := &terminalOutputWriter{
+		stream:     sender,
+		sendMu:     &sync.Mutex{},
+		lastActive: &lastActive,
+	}
+
+	n, err := writer.Write(nil)
+	if err != nil {
+		t.Fatalf("Write(nil) error = %v", err)
+	}
+	if n != 0 || len(sender.frames) != 0 {
+		t.Fatalf("Write(nil) bytes=%d frames=%d, want 0 and 0", n, len(sender.frames))
+	}
+
+	sendErr := errors.New("send failed")
+	sender.err = sendErr
+	n, err = writer.Write([]byte("x"))
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("Write() error = %v, want %v", err, sendErr)
+	}
+	if n != 0 {
+		t.Fatalf("Write() bytes = %d, want 0 on send error", n)
+	}
+}
+
+func TestTerminalErrorFrameSetsProtocolFields(t *testing.T) {
+	frame := terminalErrorFrame("req-1", "session-1", "sandbox-1", "container-1", "boom")
+
+	if frame.GetType() != cubeboxv1.TerminalFrame_ERROR {
+		t.Fatalf("frame type = %v, want ERROR", frame.GetType())
+	}
+	if frame.GetRequestID() != "req-1" || frame.GetSessionId() != "session-1" || frame.GetSandboxId() != "sandbox-1" || frame.GetContainerId() != "container-1" {
+		t.Fatalf("frame metadata mismatch: %+v", frame)
+	}
+	if frame.GetMessage() != "boom" {
+		t.Fatalf("frame message = %q, want %q", frame.GetMessage(), "boom")
+	}
+}
+
+func TestTerminalIdleExpired(t *testing.T) {
+	now := time.Unix(100, 0)
+	timeout := 15 * time.Minute
+
+	tests := []struct {
+		name       string
+		lastActive time.Time
+		want       bool
+	}{
+		{name: "active within timeout", lastActive: now.Add(-timeout + time.Second), want: false},
+		{name: "exact timeout boundary", lastActive: now.Add(-timeout), want: false},
+		{name: "past timeout", lastActive: now.Add(-timeout - time.Second), want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := terminalIdleExpired(tt.lastActive.UnixNano(), now, timeout)
+			if got != tt.want {
+				t.Fatalf("terminalIdleExpired() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTerminalFrameRefreshesIdleOnlyForInputBytes(t *testing.T) {
+	tests := []struct {
+		name  string
+		frame *cubeboxv1.TerminalFrame
+		want  bool
+	}{
+		{
+			name:  "input bytes",
+			frame: &cubeboxv1.TerminalFrame{Type: cubeboxv1.TerminalFrame_INPUT, Data: []byte("ls\n")},
+			want:  true,
+		},
+		{
+			name:  "empty input",
+			frame: &cubeboxv1.TerminalFrame{Type: cubeboxv1.TerminalFrame_INPUT},
+			want:  false,
+		},
+		{
+			name:  "ping keepalive",
+			frame: &cubeboxv1.TerminalFrame{Type: cubeboxv1.TerminalFrame_PING},
+			want:  false,
+		},
+		{
+			name:  "resize control",
+			frame: &cubeboxv1.TerminalFrame{Type: cubeboxv1.TerminalFrame_RESIZE, Rows: 31, Cols: 97},
+			want:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := terminalFrameRefreshesIdle(tt.frame)
+			if got != tt.want {
+				t.Fatalf("terminalFrameRefreshesIdle() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

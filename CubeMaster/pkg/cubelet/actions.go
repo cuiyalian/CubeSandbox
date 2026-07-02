@@ -208,3 +208,32 @@ func Exec(ctx context.Context, calleeEp string,
 	defer cancel()
 	return c.Exec(ctx, req)
 }
+
+type TerminalStream struct {
+	cubebox.CubeboxMgr_TerminalClient
+	close func() error
+}
+
+func (s *TerminalStream) Close() error {
+	if s == nil || s.close == nil {
+		return nil
+	}
+	return s.close()
+}
+
+func Terminal(ctx context.Context, calleeEp string) (*TerminalStream, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	c := cubebox.NewCubeboxMgrClient(conn.Value())
+	stream, err := c.Terminal(ctx)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &TerminalStream{
+		CubeboxMgr_TerminalClient: stream,
+		close:                     conn.Close,
+	}, nil
+}

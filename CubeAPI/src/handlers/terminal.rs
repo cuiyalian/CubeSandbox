@@ -1,0 +1,630 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+use axum::{
+    extract::{
+        ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::{HeaderMap, Method, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use chrono::{Duration, Utc};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
+use uuid::Uuid;
+
+use crate::{
+    error::{AppError, AppResult},
+    logging::{LogEvent, LogLevel},
+    models::{
+        ApiError, SandboxContainer, SandboxState, TerminalSessionRequest, TerminalSessionResponse,
+    },
+    state::{AppState, TerminalTicket},
+};
+use dashmap::DashMap;
+
+const TERMINAL_TICKET_TTL_SECS: i64 = 60;
+const SESSION_HEADER: &str = "x-session-token";
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalWsQuery {
+    pub ticket: String,
+}
+
+enum AuthCredential {
+    Bearer(String),
+    ApiKey(String),
+}
+
+#[utoipa::path(
+    post,
+    path = "/sandboxes/{sandboxID}/terminal/sessions",
+    params(
+        ("sandboxID" = String, Path, description = "Sandbox identifier")
+    ),
+    request_body = TerminalSessionRequest,
+    responses(
+        (status = 201, description = "Short-lived WebSocket terminal ticket", body = TerminalSessionResponse),
+        (status = 401, description = "Unauthorized", body = ApiError),
+        (status = 404, description = "Sandbox not found", body = ApiError),
+        (status = 409, description = "Sandbox or container is not running", body = ApiError)
+    )
+)]
+pub async fn create_terminal_session(
+    State(state): State<AppState>,
+    Path(sandbox_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TerminalSessionRequest>,
+) -> AppResult<impl IntoResponse> {
+    let operator = authorize_terminal_request(
+        &state,
+        &headers,
+        &format!("/cubeapi/v1/sandboxes/{}/terminal/sessions", sandbox_id),
+        Method::POST,
+    )
+    .await?;
+
+    let detail = state.services.sandboxes.get_sandbox(&sandbox_id).await?;
+    if detail.state != SandboxState::Running {
+        return Err(AppError::Conflict(format!(
+            "sandbox {} is not running",
+            sandbox_id
+        )));
+    }
+
+    let requested_container = body
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let container_id =
+        select_terminal_container(&sandbox_id, &detail.containers, requested_container)?;
+
+    prune_expired_tickets(&state);
+    let session_id = Uuid::new_v4().to_string();
+    let ticket = Uuid::new_v4().simple().to_string();
+    let request_id = Uuid::new_v4().to_string();
+    let expires_at = Utc::now() + Duration::seconds(TERMINAL_TICKET_TTL_SECS);
+    state.terminal_tickets.insert(
+        ticket.clone(),
+        TerminalTicket {
+            sandbox_id: sandbox_id.clone(),
+            container_id,
+            session_id: session_id.clone(),
+            request_id,
+            operator: operator.clone(),
+            expires_at,
+        },
+    );
+
+    state
+        .logger
+        .log(
+            LogEvent::new(LogLevel::Info, "terminal.ticket.created")
+                .field("sandbox_id", &sandbox_id)
+                .field("session_id", &session_id)
+                .field("operator", &operator),
+        )
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(TerminalSessionResponse {
+            session_id,
+            ticket: ticket.clone(),
+            websocket_url: format!(
+                "/cubeapi/v1/sandboxes/{}/terminal/ws?ticket={}",
+                sandbox_id, ticket
+            ),
+            expires_at,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/sandboxes/{sandboxID}/terminal/ws",
+    params(
+        ("sandboxID" = String, Path, description = "Sandbox identifier"),
+        ("ticket" = String, Query, description = "Short-lived one-time terminal ticket")
+    ),
+    responses(
+        (status = 101, description = "WebSocket upgrade"),
+        (status = 401, description = "Invalid or expired ticket", body = ApiError)
+    )
+)]
+pub async fn terminal_ws(
+    State(state): State<AppState>,
+    Path(sandbox_id): Path<String>,
+    Query(params): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> AppResult<impl IntoResponse> {
+    let ticket = take_terminal_ticket(
+        state.terminal_tickets.as_ref(),
+        &params.ticket,
+        &sandbox_id,
+        Utc::now(),
+    )?;
+
+    Ok(ws.on_upgrade(move |socket| proxy_terminal_ws(state, ticket, socket)))
+}
+
+fn take_terminal_ticket(
+    tickets: &DashMap<String, TerminalTicket>,
+    ticket_value: &str,
+    sandbox_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> AppResult<TerminalTicket> {
+    let Some((_, ticket)) = tickets.remove(ticket_value) else {
+        return Err(AppError::Unauthorized(
+            "terminal ticket is invalid or already used".to_string(),
+        ));
+    };
+    if ticket.sandbox_id != sandbox_id {
+        return Err(AppError::Unauthorized(
+            "terminal ticket does not match sandbox".to_string(),
+        ));
+    }
+    if ticket.expires_at <= now {
+        return Err(AppError::Unauthorized(
+            "terminal ticket has expired".to_string(),
+        ));
+    }
+    Ok(ticket)
+}
+
+fn select_terminal_container(
+    sandbox_id: &str,
+    containers: &[SandboxContainer],
+    requested: Option<&str>,
+) -> AppResult<Option<String>> {
+    if let Some(container_id) = requested {
+        let Some(container) = containers.iter().find(|c| c.container_id == container_id) else {
+            return Err(AppError::NotFound(format!(
+                "container {} not found",
+                container_id
+            )));
+        };
+        if container.state != "running" {
+            return Err(AppError::Conflict(format!(
+                "container {} is not running",
+                container_id
+            )));
+        }
+        return Ok(Some(container.container_id.clone()));
+    }
+
+    Ok(containers
+        .iter()
+        .find(|c| c.state == "running" && (c.kind == "sandbox" || c.container_id == sandbox_id))
+        .or_else(|| containers.iter().find(|c| c.state == "running"))
+        .map(|c| c.container_id.clone()))
+}
+
+fn prune_expired_tickets(state: &AppState) {
+    let now = Utc::now();
+    state
+        .terminal_tickets
+        .retain(|_, ticket| ticket.expires_at > now);
+}
+
+async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: WebSocket) {
+    let session_id = ticket.session_id.clone();
+    let sandbox_id = ticket.sandbox_id.clone();
+    let container_id = ticket.container_id.clone().unwrap_or_default();
+    let operator = ticket.operator.clone();
+
+    log_terminal_access(
+        &state,
+        "terminal.opened",
+        &sandbox_id,
+        &container_id,
+        &session_id,
+        &operator,
+        None,
+    )
+    .await;
+
+    let upstream_url = match build_cubemaster_terminal_url(&state, &ticket) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to build CubeMaster terminal URL");
+            send_terminal_ws_error(
+                &mut socket,
+                &session_id,
+                "failed to build terminal upstream URL",
+            )
+            .await;
+            log_terminal_access(
+                &state,
+                "terminal.closed",
+                &sandbox_id,
+                &container_id,
+                &session_id,
+                &operator,
+                Some("upstream_url_error"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let upstream = match connect_async(upstream_url.as_str()).await {
+        Ok((stream, _)) => stream,
+        Err(err) => {
+            tracing::error!(error = %err, url = %upstream_url, "failed to connect CubeMaster terminal websocket");
+            send_terminal_ws_error(
+                &mut socket,
+                &session_id,
+                "failed to connect terminal upstream",
+            )
+            .await;
+            log_terminal_access(
+                &state,
+                "terminal.closed",
+                &sandbox_id,
+                &container_id,
+                &session_id,
+                &operator,
+                Some("upstream_connect_error"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+
+    let client_to_upstream = async {
+        while let Some(message) = client_rx.next().await {
+            let message = match message {
+                Ok(message) => message,
+                Err(err) => {
+                    tracing::debug!(error = %err, "terminal websocket read from client failed");
+                    break;
+                }
+            };
+            let upstream_message = match message {
+                ClientMessage::Text(text) => UpstreamMessage::Text(text),
+                ClientMessage::Binary(data) => UpstreamMessage::Binary(data),
+                ClientMessage::Ping(data) => UpstreamMessage::Ping(data),
+                ClientMessage::Pong(data) => UpstreamMessage::Pong(data),
+                ClientMessage::Close(_) => {
+                    let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                    break;
+                }
+            };
+            if upstream_tx.send(upstream_message).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let upstream_to_client = async {
+        while let Some(message) = upstream_rx.next().await {
+            let message = match message {
+                Ok(message) => message,
+                Err(err) => {
+                    tracing::debug!(error = %err, "terminal websocket read from CubeMaster failed");
+                    break;
+                }
+            };
+            let client_message = match message {
+                UpstreamMessage::Text(text) => ClientMessage::Text(text),
+                UpstreamMessage::Binary(data) => ClientMessage::Binary(data),
+                UpstreamMessage::Ping(data) => ClientMessage::Ping(data),
+                UpstreamMessage::Pong(data) => ClientMessage::Pong(data),
+                UpstreamMessage::Close(_) => {
+                    let _ = client_tx.send(ClientMessage::Close(None)).await;
+                    break;
+                }
+                UpstreamMessage::Frame(_) => continue,
+            };
+            if client_tx.send(client_message).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let close_reason = tokio::select! {
+        _ = client_to_upstream => "client_closed",
+        _ = upstream_to_client => "upstream_closed",
+    };
+
+    log_terminal_access(
+        &state,
+        "terminal.closed",
+        &sandbox_id,
+        &container_id,
+        &session_id,
+        &operator,
+        Some(close_reason),
+    )
+    .await;
+}
+
+async fn log_terminal_access(
+    state: &AppState,
+    event: &str,
+    sandbox_id: &str,
+    container_id: &str,
+    session_id: &str,
+    operator: &str,
+    close_reason: Option<&str>,
+) {
+    let mut log_event = LogEvent::new(LogLevel::Info, event)
+        .field("sandbox_id", sandbox_id)
+        .field("container_id", container_id)
+        .field("session_id", session_id)
+        .field("operator", operator);
+    if let Some(reason) = close_reason {
+        log_event = log_event.field("close_reason", reason);
+    }
+    state.logger.log(log_event).await;
+}
+
+async fn send_terminal_ws_error(socket: &mut WebSocket, session_id: &str, message: &str) {
+    let payload = serde_json::json!({
+        "type": "error",
+        "message": message,
+        "sessionID": session_id,
+    })
+    .to_string();
+    let _ = socket.send(ClientMessage::Text(payload)).await;
+    let _ = socket.send(ClientMessage::Close(None)).await;
+}
+
+fn build_cubemaster_terminal_url(
+    state: &AppState,
+    ticket: &TerminalTicket,
+) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&state.config.cubemaster_url)?;
+    let ws_scheme = match url.scheme() {
+        "https" => "wss",
+        _ => "ws",
+    };
+    url.set_scheme(ws_scheme)
+        .map_err(|_| anyhow::anyhow!("invalid CubeMaster URL scheme"))?;
+    url.set_path("/cube/sandbox/terminal");
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("request_id", &ticket.request_id)
+            .append_pair("sandbox_id", &ticket.sandbox_id)
+            .append_pair("session_id", &ticket.session_id)
+            .append_pair("instance_type", &state.config.instance_type);
+        if let Some(container_id) = ticket.container_id.as_deref() {
+            query.append_pair("container_id", container_id);
+        }
+    }
+    Ok(url)
+}
+
+async fn authorize_terminal_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_path: &str,
+    request_method: Method,
+) -> AppResult<String> {
+    let callback_url = match state.config.auth_callback_url.as_deref() {
+        Some(url) if !url.is_empty() => url,
+        _ => return Ok("anonymous".to_string()),
+    };
+
+    if let Some(username) = validate_webui_session(state, headers).await? {
+        return Ok(username);
+    }
+
+    let credential = extract_credential(headers).ok_or_else(|| {
+        AppError::Unauthorized(
+            "Missing authentication: provide a WebUI session, Bearer token, or X-API-Key"
+                .to_string(),
+        )
+    })?;
+
+    let req_builder = state
+        .http_client
+        .post(callback_url)
+        .header("X-Request-Path", request_path)
+        .header("X-Request-Method", request_method.as_str());
+
+    let (req_builder, operator) = match credential {
+        AuthCredential::Bearer(token) => (
+            req_builder.header("Authorization", format!("Bearer {}", token)),
+            "bearer".to_string(),
+        ),
+        AuthCredential::ApiKey(key) => (
+            req_builder.header("X-API-Key", key.as_str()),
+            "api_key".to_string(),
+        ),
+    };
+
+    let callback_resp = req_builder.send().await.map_err(|e| {
+        tracing::error!(error = %e, callback_url = %callback_url, "auth callback request failed");
+        AppError::Internal(anyhow::anyhow!("Auth callback unreachable: {}", e))
+    })?;
+
+    if callback_resp.status().as_u16() == 200 {
+        Ok(operator)
+    } else {
+        Err(AppError::Unauthorized(
+            "Authentication rejected by callback".to_string(),
+        ))
+    }
+}
+
+async fn validate_webui_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> AppResult<Option<String>> {
+    let Some(store) = &state.agenthub_store else {
+        return Ok(None);
+    };
+    let Some(token) = headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    store
+        .validate_session(token)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to validate session: {}", e)))
+}
+
+fn extract_credential(headers: &HeaderMap) -> Option<AuthCredential> {
+    if let Some(token) = headers
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(AuthCredential::Bearer(token.to_string()));
+    }
+    headers
+        .get("X-API-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| AuthCredential::ApiKey(v.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ticket(sandbox_id: &str, expires_at: chrono::DateTime<Utc>) -> TerminalTicket {
+        TerminalTicket {
+            sandbox_id: sandbox_id.to_string(),
+            container_id: Some(format!("{}-container", sandbox_id)),
+            session_id: "session-1".to_string(),
+            request_id: "request-1".to_string(),
+            operator: "operator-1".to_string(),
+            expires_at,
+        }
+    }
+
+    fn container(id: &str, kind: &str, state: &str) -> SandboxContainer {
+        SandboxContainer {
+            container_id: id.to_string(),
+            name: id.to_string(),
+            status: if state == "running" { 1 } else { 0 },
+            state: state.to_string(),
+            image: "test-image".to_string(),
+            kind: kind.to_string(),
+        }
+    }
+
+    #[test]
+    fn select_terminal_container_prefers_primary_running_container() {
+        let containers = vec![
+            container("sidecar", "helper", "running"),
+            container("sandbox-1", "sandbox", "running"),
+        ];
+
+        let selected = select_terminal_container("sandbox-1", &containers, None).unwrap();
+
+        assert_eq!(selected.as_deref(), Some("sandbox-1"));
+    }
+
+    #[test]
+    fn select_terminal_container_falls_back_when_metadata_is_empty() {
+        let selected = select_terminal_container("sandbox-1", &[], None).unwrap();
+
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn select_terminal_container_rejects_missing_requested_container() {
+        let containers = vec![container("sandbox-1", "sandbox", "running")];
+
+        let err = select_terminal_container("sandbox-1", &containers, Some("missing"))
+            .expect_err("missing container should be rejected");
+
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[test]
+    fn select_terminal_container_rejects_non_running_requested_container() {
+        let containers = vec![container("sandbox-1", "sandbox", "paused")];
+
+        let err = select_terminal_container("sandbox-1", &containers, Some("sandbox-1"))
+            .expect_err("paused container should be rejected");
+
+        assert!(matches!(err, AppError::Conflict(_)));
+    }
+
+    #[test]
+    fn extract_credential_prefers_bearer_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer token-1".parse().unwrap());
+        headers.insert("X-API-Key", "key-1".parse().unwrap());
+
+        let credential = extract_credential(&headers).expect("credential should be extracted");
+
+        assert!(matches!(credential, AuthCredential::Bearer(token) if token == "token-1"));
+    }
+
+    #[test]
+    fn extract_credential_accepts_api_key_without_bearer() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-API-Key", " key-1 ".parse().unwrap());
+
+        let credential = extract_credential(&headers).expect("credential should be extracted");
+
+        assert!(matches!(credential, AuthCredential::ApiKey(key) if key == "key-1"));
+    }
+
+    #[test]
+    fn extract_credential_rejects_empty_or_non_bearer_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Basic token-1".parse().unwrap());
+        headers.insert("X-API-Key", "   ".parse().unwrap());
+
+        assert!(extract_credential(&headers).is_none());
+    }
+
+    #[test]
+    fn take_terminal_ticket_consumes_valid_ticket_once() {
+        let tickets = DashMap::new();
+        tickets.insert(
+            "ticket-1".to_string(),
+            ticket("sandbox-1", Utc::now() + Duration::seconds(60)),
+        );
+
+        let first = take_terminal_ticket(&tickets, "ticket-1", "sandbox-1", Utc::now()).unwrap();
+        let second = take_terminal_ticket(&tickets, "ticket-1", "sandbox-1", Utc::now());
+
+        assert_eq!(first.sandbox_id, "sandbox-1");
+        assert!(matches!(second, Err(AppError::Unauthorized(_))));
+    }
+
+    #[test]
+    fn take_terminal_ticket_rejects_mismatched_or_expired_ticket() {
+        let tickets = DashMap::new();
+        tickets.insert(
+            "wrong-sandbox".to_string(),
+            ticket("sandbox-1", Utc::now() + Duration::seconds(60)),
+        );
+        tickets.insert(
+            "expired".to_string(),
+            ticket("sandbox-1", Utc::now() - Duration::seconds(1)),
+        );
+
+        let mismatched = take_terminal_ticket(&tickets, "wrong-sandbox", "sandbox-2", Utc::now());
+        let expired = take_terminal_ticket(&tickets, "expired", "sandbox-1", Utc::now());
+
+        assert!(matches!(mismatched, Err(AppError::Unauthorized(_))));
+        assert!(matches!(expired, Err(AppError::Unauthorized(_))));
+        assert!(tickets.is_empty());
+    }
+}

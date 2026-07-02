@@ -1092,6 +1092,18 @@ pub struct SandboxDetail {
     pub disk_size_mb: i32,
     pub annotations: HashMap<String, String>,
     pub labels: HashMap<String, String>,
+    pub containers: Vec<SandboxContainerDetail>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SandboxContainerDetail {
+    pub container_id: String,
+    pub name: String,
+    pub status: i32,
+    pub state: String,
+    pub image: String,
+    pub kind: String,
 }
 
 fn parse_cpu_millicores(s: &str) -> i32 {
@@ -1256,6 +1268,18 @@ impl GetSandboxResponse {
             _ => SandboxStatus::Unknown,
         };
         let template_id = extract_template_id(&item.template_id, &item.annotations, &item.labels);
+        let containers = item
+            .containers
+            .iter()
+            .map(|c| SandboxContainerDetail {
+                container_id: c.container_id.clone(),
+                name: c.name.clone(),
+                status: c.status,
+                state: sandbox_status_text_from_code(c.status).to_string(),
+                image: c.image.clone(),
+                kind: c.kind.clone(),
+            })
+            .collect();
         let sid = item.sandbox_id;
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
@@ -1270,6 +1294,7 @@ impl GetSandboxResponse {
             disk_size_mb: 0,
             annotations: item.annotations,
             labels: item.labels,
+            containers,
         })
     }
 }

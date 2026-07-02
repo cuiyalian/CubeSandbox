@@ -17,8 +17,9 @@ use crate::{
     },
     error::{AppError, AppResult},
     models::{
-        EgressRule, LogLevel as ModelLogLevel, NewSandbox, Sandbox, SandboxDetail, SandboxLog,
-        SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxNetworkConfig, SandboxState,
+        EgressRule, LogLevel as ModelLogLevel, NewSandbox, Sandbox, SandboxContainer,
+        SandboxDetail, SandboxLog, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response,
+        SandboxNetworkConfig, SandboxState,
     },
 };
 
@@ -140,6 +141,18 @@ impl SandboxService {
             metadata: optional_metadata(d.labels),
             state: sandbox_state_from_status(d.status),
             volume_mounts: None,
+            containers: d
+                .containers
+                .into_iter()
+                .map(|c| SandboxContainer {
+                    container_id: c.container_id,
+                    name: c.name,
+                    status: c.status,
+                    state: c.state,
+                    image: c.image,
+                    kind: c.kind,
+                })
+                .collect(),
         })
     }
 
