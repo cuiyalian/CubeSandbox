@@ -14,6 +14,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
 use uuid::Uuid;
 
@@ -433,7 +434,7 @@ async fn authorize_terminal_request(
         .header("X-Request-Path", request_path)
         .header("X-Request-Method", request_method.as_str());
 
-    let (req_builder, operator) = match credential {
+    let (req_builder, fallback_operator) = match credential {
         AuthCredential::Bearer(token) => (
             req_builder.header("Authorization", format!("Bearer {}", token)),
             "bearer".to_string(),
@@ -446,11 +447,17 @@ async fn authorize_terminal_request(
 
     let callback_resp = req_builder.send().await.map_err(|e| {
         tracing::error!(error = %e, callback_url = %callback_url, "auth callback request failed");
-        AppError::Internal(anyhow::anyhow!("Auth callback unreachable: {}", e))
+        AppError::Unauthorized("Authentication callback is unreachable".to_string())
     })?;
 
-    if callback_resp.status().as_u16() == 200 {
-        Ok(operator)
+    let status = callback_resp.status();
+    let operator_from_headers = terminal_operator_from_headers(callback_resp.headers());
+    let callback_body = callback_resp.text().await.unwrap_or_default();
+
+    if status.as_u16() == 200 {
+        Ok(operator_from_headers
+            .or_else(|| terminal_operator_from_body(&callback_body))
+            .unwrap_or(fallback_operator))
     } else {
         Err(AppError::Unauthorized(
             "Authentication rejected by callback".to_string(),
@@ -496,6 +503,41 @@ fn extract_credential(headers: &HeaderMap) -> Option<AuthCredential> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|v| AuthCredential::ApiKey(v.to_string()))
+}
+
+fn terminal_operator_from_headers(headers: &HeaderMap) -> Option<String> {
+    ["x-operator", "x-authenticated-user", "x-user", "x-username"]
+        .iter()
+        .find_map(|name| {
+            headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(non_empty_terminal_operator)
+        })
+}
+
+fn terminal_operator_from_body(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    match value {
+        Value::String(s) => non_empty_terminal_operator(&s),
+        Value::Object(map) => ["operator", "username", "user", "subject", "sub"]
+            .iter()
+            .find_map(|key| {
+                map.get(*key)
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_terminal_operator)
+            }),
+        _ => None,
+    }
+}
+
+fn non_empty_terminal_operator(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.chars().take(128).collect())
+    }
 }
 
 #[cfg(test)]
@@ -591,6 +633,34 @@ mod tests {
         headers.insert("X-API-Key", "   ".parse().unwrap());
 
         assert!(extract_credential(&headers).is_none());
+    }
+
+    #[test]
+    fn terminal_operator_from_headers_prefers_explicit_identity() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-authenticated-user", " alice ".parse().unwrap());
+        headers.insert("x-user", "bob".parse().unwrap());
+
+        let operator = terminal_operator_from_headers(&headers);
+
+        assert_eq!(operator.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn terminal_operator_from_body_accepts_common_identity_fields() {
+        assert_eq!(
+            terminal_operator_from_body(r#"{"username":"alice"}"#).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            terminal_operator_from_body(r#"{"operator":" operator-1 "}"#).as_deref(),
+            Some("operator-1")
+        );
+        assert_eq!(
+            terminal_operator_from_body(r#""subject-1""#).as_deref(),
+            Some("subject-1")
+        );
+        assert!(terminal_operator_from_body(r#"{"ignored":"value"}"#).is_none());
     }
 
     #[test]

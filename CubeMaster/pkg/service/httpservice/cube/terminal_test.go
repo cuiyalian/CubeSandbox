@@ -4,7 +4,42 @@
 
 package cube
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
+
+func TestTerminalOriginAllowed(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		origin string
+		want   bool
+	}{
+		{name: "missing origin", host: "127.0.0.1:8089", want: true},
+		{name: "same host", host: "127.0.0.1:8089", origin: "http://127.0.0.1:8089", want: true},
+		{name: "same host different case", host: "LOCALHOST:8089", origin: "http://localhost:8089", want: true},
+		{name: "different port", host: "127.0.0.1:8089", origin: "http://127.0.0.1:12088", want: false},
+		{name: "different host", host: "127.0.0.1:8089", origin: "https://example.com", want: false},
+		{name: "invalid origin", host: "127.0.0.1:8089", origin: "://bad", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{
+				Host:   tt.host,
+				Header: http.Header{},
+			}
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+
+			if got := terminalOriginAllowed(req); got != tt.want {
+				t.Fatalf("terminalOriginAllowed() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestParseTerminalUint32(t *testing.T) {
 	tests := []struct {

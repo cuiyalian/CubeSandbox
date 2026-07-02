@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,9 +34,19 @@ const (
 var terminalUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
+	CheckOrigin:     terminalOriginAllowed,
+}
+
+func terminalOriginAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
 		return true
-	},
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
 }
 
 type terminalWSControlFrame struct {
@@ -248,10 +259,11 @@ func bridgeWebsocketToTerminal(conn *websocket.Conn, stream *cubelet.TerminalStr
 			if err := json.Unmarshal(data, &frame); err != nil {
 				continue
 			}
+			var sendErr error
 			switch strings.ToLower(frame.Type) {
 			case "resize":
 				if frame.Rows > 0 && frame.Cols > 0 {
-					err = stream.Send(&cubebox.TerminalFrame{
+					sendErr = stream.Send(&cubebox.TerminalFrame{
 						Type:        cubebox.TerminalFrame_RESIZE,
 						RequestID:   requestID,
 						SessionId:   sessionID,
@@ -262,14 +274,14 @@ func bridgeWebsocketToTerminal(conn *websocket.Conn, stream *cubelet.TerminalStr
 					})
 				}
 			case "ping":
-				err = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_PING, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+				sendErr = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_PING, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
 			case "close":
-				err = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
-				errCh <- err
+				sendErr = stream.Send(&cubebox.TerminalFrame{Type: cubebox.TerminalFrame_CLOSE, RequestID: requestID, SessionId: sessionID, SandboxId: sandboxID, ContainerId: containerID})
+				errCh <- sendErr
 				return
 			}
-			if err != nil {
-				errCh <- err
+			if sendErr != nil {
+				errCh <- sendErr
 				return
 			}
 		case websocket.CloseMessage:

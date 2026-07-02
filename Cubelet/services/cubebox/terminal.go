@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"runtime/debug"
@@ -24,6 +25,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/cubelog"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 var terminalIdleTimeout = 15 * time.Minute
@@ -72,6 +75,10 @@ func terminalIdleExpired(lastActive int64, now time.Time, timeout time.Duration)
 
 func terminalFrameRefreshesIdle(frame *cubeboxv1.TerminalFrame) bool {
 	return frame.GetType() == cubeboxv1.TerminalFrame_INPUT && len(frame.GetData()) > 0
+}
+
+func terminalStreamClosedCleanly(err error) bool {
+	return errors.Is(err, io.EOF) || grpcstatus.Code(err) == codes.Canceled || grpcstatus.Code(err) == codes.OK
 }
 
 func terminalSend(stream terminalStreamSender, sendMu *sync.Mutex, frame *cubeboxv1.TerminalFrame) error {
@@ -277,7 +284,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			if recvErr != nil {
 				closeStdin(recvErr)
 				_ = process.CloseIO(ctx, containerd.WithStdinCloser)
-				if recvErr != io.EOF {
+				if !terminalStreamClosedCleanly(recvErr) {
 					errCh <- recvErr
 				}
 				return

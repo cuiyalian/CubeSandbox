@@ -6,12 +6,15 @@ package cubebox
 
 import (
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeTerminalSender struct {
@@ -164,6 +167,30 @@ func TestTerminalFrameRefreshesIdleOnlyForInputBytes(t *testing.T) {
 			got := terminalFrameRefreshesIdle(tt.frame)
 			if got != tt.want {
 				t.Fatalf("terminalFrameRefreshesIdle() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTerminalStreamClosedCleanly(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "eof", err: io.EOF, want: true},
+		{name: "wrapped eof", err: errors.Join(io.EOF), want: true},
+		{name: "grpc canceled", err: status.Error(codes.Canceled, "client closed"), want: true},
+		{name: "grpc ok", err: status.Error(codes.OK, ""), want: true},
+		{name: "grpc unavailable", err: status.Error(codes.Unavailable, "downstream failed"), want: false},
+		{name: "plain error", err: errors.New("read failed"), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := terminalStreamClosedCleanly(tt.err)
+			if got != tt.want {
+				t.Fatalf("terminalStreamClosedCleanly() = %v, want %v", got, tt.want)
 			}
 		})
 	}
