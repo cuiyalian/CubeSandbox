@@ -15,6 +15,7 @@ import (
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/errdefs"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -38,6 +39,24 @@ type fakeTerminalKiller struct {
 func (k *fakeTerminalKiller) Kill(_ context.Context, signal syscall.Signal, _ ...containerd.KillOpts) error {
 	k.signal = signal
 	return k.err
+}
+
+type fakeTerminalDeleter struct {
+	errs  []error
+	calls int
+}
+
+func (d *fakeTerminalDeleter) Delete(context.Context, ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error) {
+	d.calls++
+	if len(d.errs) == 0 {
+		return &containerd.ExitStatus{}, nil
+	}
+	err := d.errs[0]
+	d.errs = d.errs[1:]
+	if err != nil {
+		return nil, err
+	}
+	return &containerd.ExitStatus{}, nil
 }
 
 func TestTerminalOutputWriterCopiesDataAndSetsMetadata(t *testing.T) {
@@ -226,6 +245,50 @@ func TestTerminalKillProcessReturnsError(t *testing.T) {
 
 	if err := terminalKillProcess(context.Background(), killer); !errors.Is(err, wantErr) {
 		t.Fatalf("terminalKillProcess() error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestTerminalDeleteProcessRetriesFailedPrecondition(t *testing.T) {
+	oldInterval := terminalDeleteRetryInterval
+	terminalDeleteRetryInterval = time.Millisecond
+	defer func() { terminalDeleteRetryInterval = oldInterval }()
+
+	deleter := &fakeTerminalDeleter{
+		errs: []error{errdefs.ErrFailedPrecondition, nil},
+	}
+
+	if err := terminalDeleteProcess(context.Background(), deleter, time.Second); err != nil {
+		t.Fatalf("terminalDeleteProcess() error = %v", err)
+	}
+	if deleter.calls != 2 {
+		t.Fatalf("terminalDeleteProcess() calls = %d, want 2", deleter.calls)
+	}
+}
+
+func TestTerminalDeleteProcessTreatsNotFoundAsDeleted(t *testing.T) {
+	deleter := &fakeTerminalDeleter{
+		errs: []error{errdefs.ErrNotFound},
+	}
+
+	if err := terminalDeleteProcess(context.Background(), deleter, time.Second); err != nil {
+		t.Fatalf("terminalDeleteProcess() error = %v", err)
+	}
+	if deleter.calls != 1 {
+		t.Fatalf("terminalDeleteProcess() calls = %d, want 1", deleter.calls)
+	}
+}
+
+func TestTerminalDeleteProcessReturnsNonRetryableError(t *testing.T) {
+	wantErr := errors.New("delete failed")
+	deleter := &fakeTerminalDeleter{
+		errs: []error{wantErr},
+	}
+
+	if err := terminalDeleteProcess(context.Background(), deleter, time.Second); !errors.Is(err, wantErr) {
+		t.Fatalf("terminalDeleteProcess() error = %v, want %v", err, wantErr)
+	}
+	if deleter.calls != 1 {
+		t.Fatalf("terminalDeleteProcess() calls = %d, want 1", deleter.calls)
 	}
 }
 

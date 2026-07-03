@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/errorcode/v1"
@@ -34,6 +36,7 @@ import (
 var terminalIdleTimeout = 15 * time.Minute
 var terminalCloseGraceTimeout = 5 * time.Second
 var terminalKillWaitTimeout = 5 * time.Second
+var terminalDeleteRetryInterval = 100 * time.Millisecond
 
 type terminalStreamSender interface {
 	Send(*cubeboxv1.TerminalFrame) error
@@ -104,8 +107,36 @@ type terminalProcessKiller interface {
 	Kill(context.Context, syscall.Signal, ...containerd.KillOpts) error
 }
 
+type terminalProcessDeleter interface {
+	Delete(context.Context, ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error)
+}
+
 func terminalKillProcess(ctx context.Context, process terminalProcessKiller) error {
 	return process.Kill(ctx, syscall.SIGKILL)
+}
+
+func terminalDeleteRetryable(err error) bool {
+	return errdefs.IsFailedPrecondition(err) ||
+		strings.Contains(err.Error(), "process must be stopped") ||
+		strings.Contains(err.Error(), "current process state")
+}
+
+func terminalDeleteProcess(ctx context.Context, process terminalProcessDeleter, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		_, err := process.Delete(ctx)
+		if err == nil || errdefs.IsNotFound(err) {
+			return nil
+		}
+		if !terminalDeleteRetryable(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(terminalDeleteRetryInterval):
+		}
+	}
 }
 
 func terminalWaitDone(done <-chan struct{}, timeout time.Duration) bool {
@@ -270,8 +301,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	deleteProcess := func() error {
 		processMu.Lock()
 		defer processMu.Unlock()
-		_, err := process.Delete(cleanupCtx())
-		return err
+		return terminalDeleteProcess(cleanupCtx(), process, terminalKillWaitTimeout)
 	}
 	killProcess := func() error {
 		processMu.Lock()
@@ -295,18 +325,26 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	watcherStarted := false
 	defer func() {
 		closeStdin(io.EOF)
-		_ = closeProcessIO()
+		if closeErr := closeProcessIO(); closeErr != nil {
+			log.G(ctx).Warnf("terminal close process IO failed: %v", closeErr)
+		}
 		if watcherStarted {
 			select {
 			case <-done:
 			default:
-				_ = killProcess()
+				if killErr := killProcess(); killErr != nil {
+					log.G(ctx).Warnf("terminal kill during cleanup failed: %v", killErr)
+				}
 				_ = terminalWaitDone(done, terminalKillWaitTimeout)
 			}
 		} else {
-			_ = killProcess()
+			if killErr := killProcess(); killErr != nil {
+				log.G(ctx).Warnf("terminal kill before watcher start failed: %v", killErr)
+			}
 		}
-		_ = deleteProcess()
+		if deleteErr := deleteProcess(); deleteErr != nil {
+			log.G(ctx).Warnf("terminal delete exec process failed: %v", deleteErr)
+		}
 		waitIO()
 	}()
 
