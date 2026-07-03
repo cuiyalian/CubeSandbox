@@ -63,6 +63,7 @@ export default function SandboxDetailPage() {
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalSessionActive, setTerminalSessionActive] = useState(false);
   const onLifecycleError = (err: unknown) => {
     setActionError(formatSandboxActionError(err, t));
   };
@@ -102,6 +103,7 @@ export default function SandboxDetailPage() {
   const containers = data?.containers ?? [];
   const hasRunningContainer = containers.length === 0 || containers.some((container) => container.state === 'running');
   const terminalDisabled = isLoading || state !== 'running' || !hasRunningContainer;
+  const pauseDisabled = pause.isPending || terminalSessionActive;
 
   return (
     <div className="animate-fade-in space-y-5">
@@ -135,7 +137,12 @@ export default function SandboxDetailPage() {
               <Play size={14} /> {t('actions.resume')}
             </Button>
           ) : (
-            <Button variant="outline" onClick={() => pause.mutate()} disabled={pause.isPending}>
+            <Button
+              variant="outline"
+              onClick={() => pause.mutate()}
+              disabled={pauseDisabled}
+              title={terminalSessionActive ? t('terminal.closeBeforePause') : t('actions.pause')}
+            >
               <Pause size={14} /> {t('actions.pause')}
             </Button>
           )}
@@ -265,6 +272,7 @@ export default function SandboxDetailPage() {
       <TerminalDialog
         open={terminalOpen}
         onOpenChange={setTerminalOpen}
+        onSessionActiveChange={setTerminalSessionActive}
         sandboxID={sandboxID}
         containers={containers}
       />

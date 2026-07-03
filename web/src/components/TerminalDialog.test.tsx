@@ -86,6 +86,7 @@ vi.mock('react-i18next', () => ({
         'terminal.status.connected': 'Connected',
         'terminal.status.closed': 'Closed',
         'terminal.status.error': 'Error',
+        'terminal.status.protocolError': 'Protocol error',
         'terminal.status.exited': `Exited ${options?.code ?? 0}`,
         'terminal.actions.decreaseFont': 'Decrease font',
         'terminal.actions.increaseFont': 'Increase font',
@@ -188,10 +189,12 @@ afterEach(() => {
 
 describe('TerminalDialog', () => {
   it('opens a terminal session, sends resize, and bridges terminal I/O', async () => {
+    const onSessionActiveChange = vi.fn();
     render(
       <TerminalDialog
         open
         onOpenChange={vi.fn()}
+        onSessionActiveChange={onSessionActiveChange}
         sandboxID="sandbox-1"
         containers={[sandboxContainer()]}
       />
@@ -222,6 +225,7 @@ describe('TerminalDialog', () => {
 
     socket.message(JSON.stringify({ type: 'exit', exitCode: 0 }));
     await waitFor(() => expect(screen.getByText('Exited 0')).toBeInTheDocument());
+    expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
   });
 
   it('shows only running containers and reconnects with a fresh ticket', async () => {
@@ -253,5 +257,30 @@ describe('TerminalDialog', () => {
     expect(MockWebSocket.instances[1].url).toBe(
       'ws://localhost/cubeapi/v1/sandboxes/sandbox-1/terminal/ws?ticket=ticket-2'
     );
+  });
+
+  it('treats non-JSON text frames as protocol errors', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onSessionActiveChange = vi.fn();
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        onSessionActiveChange={onSessionActiveChange}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.message('not-json');
+
+    await waitFor(() => expect(screen.getByText('Protocol error')).toBeInTheDocument());
+    expect(terminalMocks.instances[0].writes).toContain('\r\nProtocol error');
+    expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
+    expect(warn).toHaveBeenCalledWith('Ignoring non-JSON terminal control frame', 'not-json');
+    warn.mockRestore();
   });
 });

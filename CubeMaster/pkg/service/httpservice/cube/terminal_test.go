@@ -5,8 +5,11 @@
 package cube
 
 import (
+	"context"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
@@ -96,5 +99,41 @@ func TestSelectTerminalContainerFallbackAndExplicitID(t *testing.T) {
 	explicit := selectTerminalContainer("sandbox-1", "helper-2", containers)
 	if explicit == nil || explicit.ContainerID != "helper-2" {
 		t.Fatalf("explicit container = %#v, want helper-2", explicit)
+	}
+}
+
+func TestWaitTerminalBridgeDoneReturnsWhenDoneCloses(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+
+	start := time.Now()
+	waitTerminalBridgeDone(context.Background(), done, time.Second)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("waitTerminalBridgeDone() took %s for closed done channel", elapsed)
+	}
+}
+
+func TestWaitTerminalBridgeDoneHonorsTimeout(t *testing.T) {
+	done := make(chan struct{})
+
+	start := time.Now()
+	waitTerminalBridgeDone(context.Background(), done, time.Millisecond)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("waitTerminalBridgeDone() took %s, want timeout near 1ms", elapsed)
+	}
+}
+
+func TestWaitTerminalBridgeGoroutinesReturnsAfterWaitGroup(t *testing.T) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+	}()
+
+	start := time.Now()
+	waitTerminalBridgeGoroutines(context.Background(), &wg, time.Second)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("waitTerminalBridgeGoroutines() took %s", elapsed)
 	}
 }

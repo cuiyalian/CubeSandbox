@@ -18,6 +18,7 @@ type TerminalStatus = 'idle' | 'connecting' | 'connected' | 'closed' | 'error';
 interface TerminalDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSessionActiveChange?: (active: boolean) => void;
   sandboxID: string;
   containers?: SandboxContainer[];
 }
@@ -29,8 +30,15 @@ interface TerminalControlFrame {
 }
 
 const encoder = new TextEncoder();
+const closeReleaseTimeoutMs = 15_000;
 
-export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] }: TerminalDialogProps) {
+export function TerminalDialog({
+  open,
+  onOpenChange,
+  onSessionActiveChange,
+  sandboxID,
+  containers = [],
+}: TerminalDialogProps) {
   const { t } = useTranslation('sandboxDetail');
   const tr = (key: string, options?: Record<string, unknown>) => t(key as any, options as any);
   const [terminalHostElement, setTerminalHostElement] = useState<HTMLDivElement | null>(null);
@@ -73,14 +81,35 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
   };
 
   const closeSocket = () => {
-    socketGenerationRef.current += 1;
+    const closeGeneration = socketGenerationRef.current + 1;
+    socketGenerationRef.current = closeGeneration;
     clearPingTimer();
     const socket = socketRef.current;
     socketRef.current = null;
+    if (!socket) {
+      onSessionActiveChange?.(false);
+      return;
+    }
+    const releaseSession = () => {
+      if (socketGenerationRef.current === closeGeneration) {
+        onSessionActiveChange?.(false);
+      }
+    };
+    if (socket.readyState === WebSocket.CLOSED) {
+      releaseSession();
+      return;
+    }
+    const releaseTimer = window.setTimeout(releaseSession, closeReleaseTimeoutMs);
+    const previousOnClose = socket.onclose;
+    socket.onclose = (event) => {
+      window.clearTimeout(releaseTimer);
+      previousOnClose?.call(socket, event);
+      releaseSession();
+    };
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'close' }));
       socket.close();
-    } else if (socket) {
+    } else {
       socket.close();
     }
   };
@@ -132,6 +161,7 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
     closeSocket();
     const generation = socketGenerationRef.current + 1;
     socketGenerationRef.current = generation;
+    onSessionActiveChange?.(true);
     setStatus('connecting');
     setMessage(t('terminal.status.connecting'));
     term.reset();
@@ -164,7 +194,7 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
       socket.onmessage = (event) => {
         if (socketGenerationRef.current !== generation) return;
         if (typeof event.data === 'string') {
-          handleControlFrame(event.data, term, setStatus, setMessage, tr);
+          handleControlFrame(event.data, term, setStatus, setMessage, tr, onSessionActiveChange);
           return;
         }
         if (event.data instanceof ArrayBuffer) {
@@ -175,6 +205,7 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
 
       socket.onerror = () => {
         if (socketGenerationRef.current !== generation) return;
+        onSessionActiveChange?.(false);
         setStatus('error');
         setMessage(t('terminal.status.error'));
       };
@@ -183,11 +214,13 @@ export function TerminalDialog({ open, onOpenChange, sandboxID, containers = [] 
         if (socketGenerationRef.current !== generation) return;
         clearPingTimer();
         socketRef.current = null;
+        onSessionActiveChange?.(false);
         setStatus((current) => (current === 'error' ? current : 'closed'));
         setMessage((current) => current || t('terminal.status.closed'));
       };
     } catch (error) {
       if (socketGenerationRef.current !== generation) return;
+      onSessionActiveChange?.(false);
       setStatus('error');
       setMessage(error instanceof Error ? error.message : t('terminal.status.error'));
     }
@@ -373,13 +406,19 @@ function handleControlFrame(
   term: Terminal,
   setStatus: (status: TerminalStatus) => void,
   setMessage: (message: string) => void,
-  t: (key: string, options?: Record<string, unknown>) => string
+  t: (key: string, options?: Record<string, unknown>) => string,
+  onSessionActiveChange?: (active: boolean) => void
 ) {
   let frame: TerminalControlFrame;
   try {
     frame = JSON.parse(raw);
   } catch {
-    term.write(raw);
+    const message = t('terminal.status.protocolError');
+    console.warn('Ignoring non-JSON terminal control frame', raw);
+    onSessionActiveChange?.(false);
+    setStatus('error');
+    setMessage(message);
+    term.writeln(`\r\n${message}`);
     return;
   }
 
@@ -388,11 +427,13 @@ function handleControlFrame(
       setMessage(frame.message || '');
       break;
     case 'error':
+      onSessionActiveChange?.(false);
       setStatus('error');
       setMessage(frame.message || t('terminal.status.error'));
       term.writeln(`\r\n${frame.message || t('terminal.status.error')}`);
       break;
     case 'exit':
+      onSessionActiveChange?.(false);
       setStatus('closed');
       setMessage(t('terminal.status.exited', { code: frame.exitCode ?? 0 }));
       break;

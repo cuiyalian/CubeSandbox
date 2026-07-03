@@ -11,10 +11,11 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message as UpstreamMessage},
@@ -34,6 +35,7 @@ use dashmap::DashMap;
 
 const TERMINAL_TICKET_TTL_SECS: i64 = 60;
 const TERMINAL_WS_MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+const TERMINAL_UPSTREAM_CLOSE_TIMEOUT_SECS: u64 = 15;
 const SESSION_HEADER: &str = "x-session-token";
 
 #[derive(Debug, Deserialize)]
@@ -95,7 +97,7 @@ pub async fn create_terminal_session(
     let session_id = Uuid::new_v4().to_string();
     let ticket = Uuid::new_v4().simple().to_string();
     let request_id = Uuid::new_v4().to_string();
-    let expires_at = Utc::now() + Duration::seconds(TERMINAL_TICKET_TTL_SECS);
+    let expires_at = Utc::now() + ChronoDuration::seconds(TERMINAL_TICKET_TTL_SECS);
     state.terminal_tickets.insert(
         ticket.clone(),
         TerminalTicket {
@@ -365,9 +367,18 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
         }
     };
 
+    tokio::pin!(client_to_upstream);
+    tokio::pin!(upstream_to_client);
+
     let close_reason = tokio::select! {
-        _ = client_to_upstream => "client_closed",
-        _ = upstream_to_client => "upstream_closed",
+        _ = &mut client_to_upstream => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(TERMINAL_UPSTREAM_CLOSE_TIMEOUT_SECS),
+                &mut upstream_to_client,
+            ).await;
+            "client_closed"
+        },
+        _ = &mut upstream_to_client => "upstream_closed",
     };
 
     log_terminal_access(
@@ -760,7 +771,7 @@ mod tests {
         let tickets = DashMap::new();
         tickets.insert(
             "ticket-1".to_string(),
-            ticket("sandbox-1", Utc::now() + Duration::seconds(60)),
+            ticket("sandbox-1", Utc::now() + ChronoDuration::seconds(60)),
         );
 
         let first = take_terminal_ticket(&tickets, "ticket-1", "sandbox-1", Utc::now()).unwrap();
@@ -775,11 +786,11 @@ mod tests {
         let tickets = DashMap::new();
         tickets.insert(
             "wrong-sandbox".to_string(),
-            ticket("sandbox-1", Utc::now() + Duration::seconds(60)),
+            ticket("sandbox-1", Utc::now() + ChronoDuration::seconds(60)),
         );
         tickets.insert(
             "expired".to_string(),
-            ticket("sandbox-1", Utc::now() - Duration::seconds(1)),
+            ticket("sandbox-1", Utc::now() - ChronoDuration::seconds(1)),
         );
 
         let mismatched = take_terminal_ticket(&tickets, "wrong-sandbox", "sandbox-2", Utc::now());

@@ -467,6 +467,7 @@ mod tests {
     async fn terminal_session_route_is_rate_limited() {
         let mut config = ServerConfig::default();
         config.cubemaster_url = "http://127.0.0.1:9".to_string();
+        config.auth_callback_url = Some("http://127.0.0.1:9/auth".to_string());
         config.rate_limit_per_sec = 1;
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(build_router(state)).expect("router should build");

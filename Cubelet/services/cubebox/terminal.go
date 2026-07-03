@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -32,6 +33,7 @@ import (
 
 var terminalIdleTimeout = 15 * time.Minute
 var terminalCloseGraceTimeout = 5 * time.Second
+var terminalKillWaitTimeout = 5 * time.Second
 
 type terminalStreamSender interface {
 	Send(*cubeboxv1.TerminalFrame) error
@@ -95,6 +97,25 @@ func terminalTrySendErr(errCh chan<- error, err error) {
 	select {
 	case errCh <- err:
 	default:
+	}
+}
+
+type terminalProcessKiller interface {
+	Kill(context.Context, syscall.Signal, ...containerd.KillOpts) error
+}
+
+func terminalKillProcess(ctx context.Context, process terminalProcessKiller) error {
+	return process.Kill(ctx, syscall.SIGKILL)
+}
+
+func terminalWaitDone(done <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -163,7 +184,9 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		_ = terminalSend(stream, nil, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "sandbox not found"))
 		return nil
 	}
+	processNamespace := namespaces.Default
 	if sb.Namespace != "" {
+		processNamespace = sb.Namespace
 		ctx = namespaces.WithNamespace(ctx, sb.Namespace)
 	}
 
@@ -236,16 +259,24 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	// all terminal process calls below go through these closures.
 	processMu := &sync.Mutex{}
 	processIO := process.IO()
+	cleanupCtx := func() context.Context {
+		return namespaces.WithNamespace(context.Background(), processNamespace)
+	}
 	closeProcessIO := func() error {
 		processMu.Lock()
 		defer processMu.Unlock()
-		return process.CloseIO(ctx, containerd.WithStdinCloser)
+		return process.CloseIO(cleanupCtx(), containerd.WithStdinCloser)
 	}
 	deleteProcess := func() error {
 		processMu.Lock()
 		defer processMu.Unlock()
-		_, err := process.Delete(ctx)
+		_, err := process.Delete(cleanupCtx())
 		return err
+	}
+	killProcess := func() error {
+		processMu.Lock()
+		defer processMu.Unlock()
+		return terminalKillProcess(cleanupCtx(), process)
 	}
 	resizeProcess := func(cols, rows uint32) error {
 		processMu.Lock()
@@ -260,9 +291,21 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			}
 		})
 	}
+	done := make(chan struct{})
+	watcherStarted := false
 	defer func() {
 		closeStdin(io.EOF)
 		_ = closeProcessIO()
+		if watcherStarted {
+			select {
+			case <-done:
+			default:
+				_ = killProcess()
+				_ = terminalWaitDone(done, terminalKillWaitTimeout)
+			}
+		} else {
+			_ = killProcess()
+		}
 		_ = deleteProcess()
 		waitIO()
 	}()
@@ -297,7 +340,6 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		return err
 	}
 
-	done := make(chan struct{})
 	closeRequested := make(chan struct{})
 	var closeRequestedOnce sync.Once
 	markCloseRequested := func() {
@@ -306,6 +348,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		})
 	}
 	errCh := make(chan error, 2)
+	watcherStarted = true
 	recov.GoWithRecover(func() {
 		defer close(done)
 		status, ok := <-statusC
@@ -336,7 +379,9 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 			if recvErr != nil {
 				closeStdin(recvErr)
 				_ = closeProcessIO()
-				if !terminalStreamClosedCleanly(recvErr) {
+				if terminalStreamClosedCleanly(recvErr) {
+					log.G(ctx).Debugf("terminal stream closed cleanly: %v", recvErr)
+				} else {
 					errCh <- recvErr
 				}
 				markCloseRequested()
@@ -386,6 +431,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		select {
 		case <-ctx.Done():
 			rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
+			log.G(ctx).Debugf("terminal context closed: %v", ctx.Err())
 			return nil
 		case <-done:
 			return nil
@@ -415,6 +461,11 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 				return nil
 			case <-graceTimer.C:
 				log.G(ctx).Warnf("terminal close grace timeout reached")
+				if killErr := killProcess(); killErr != nil {
+					log.G(ctx).Warnf("terminal kill after close timeout failed: %v", killErr)
+				} else if !terminalWaitDone(done, terminalKillWaitTimeout) {
+					log.G(ctx).Warnf("terminal exec did not exit after kill")
+				}
 				return nil
 			}
 		case terminalErr := <-errCh:

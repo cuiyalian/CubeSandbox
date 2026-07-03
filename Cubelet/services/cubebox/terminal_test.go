@@ -5,13 +5,16 @@
 package cubebox
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,6 +28,16 @@ type fakeTerminalSender struct {
 func (s *fakeTerminalSender) Send(frame *cubeboxv1.TerminalFrame) error {
 	s.frames = append(s.frames, frame)
 	return s.err
+}
+
+type fakeTerminalKiller struct {
+	signal syscall.Signal
+	err    error
+}
+
+func (k *fakeTerminalKiller) Kill(_ context.Context, signal syscall.Signal, _ ...containerd.KillOpts) error {
+	k.signal = signal
+	return k.err
 }
 
 func TestTerminalOutputWriterCopiesDataAndSetsMetadata(t *testing.T) {
@@ -193,5 +206,38 @@ func TestTerminalStreamClosedCleanly(t *testing.T) {
 				t.Fatalf("terminalStreamClosedCleanly() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTerminalKillProcessUsesSigkill(t *testing.T) {
+	killer := &fakeTerminalKiller{}
+
+	if err := terminalKillProcess(context.Background(), killer); err != nil {
+		t.Fatalf("terminalKillProcess() error = %v", err)
+	}
+	if killer.signal != syscall.SIGKILL {
+		t.Fatalf("terminalKillProcess() signal = %v, want SIGKILL", killer.signal)
+	}
+}
+
+func TestTerminalKillProcessReturnsError(t *testing.T) {
+	wantErr := errors.New("kill failed")
+	killer := &fakeTerminalKiller{err: wantErr}
+
+	if err := terminalKillProcess(context.Background(), killer); !errors.Is(err, wantErr) {
+		t.Fatalf("terminalKillProcess() error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestTerminalWaitDone(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	if !terminalWaitDone(done, time.Second) {
+		t.Fatalf("terminalWaitDone() = false, want true for closed channel")
+	}
+
+	open := make(chan struct{})
+	if terminalWaitDone(open, time.Millisecond) {
+		t.Fatalf("terminalWaitDone() = true, want false for timeout")
 	}
 }

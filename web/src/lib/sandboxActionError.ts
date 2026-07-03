@@ -39,6 +39,10 @@ export function formatSandboxActionError(err: unknown, t: TranslateFn): string {
     return t('errors.resumeCapacity');
   }
 
+  if (status === 409 && /sandbox pause forbidding|terminate exec tasks first/i.test(raw)) {
+    return t('errors.closeTerminalBeforePause');
+  }
+
   if (status === 409) {
     return t('errors.conflict', { message: raw });
   }

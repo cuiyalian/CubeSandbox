@@ -21,8 +21,22 @@ vi.mock('@/api/client', () => ({
 }));
 
 vi.mock('@/components/TerminalDialog', () => ({
-  TerminalDialog: ({ open }: { open: boolean }) => (
-    <div data-testid="terminal-dialog-open">{String(open)}</div>
+  TerminalDialog: ({
+    open,
+    onSessionActiveChange,
+  }: {
+    open: boolean;
+    onSessionActiveChange?: (active: boolean) => void;
+  }) => (
+    <div data-testid="terminal-dialog-open">
+      {String(open)}
+      <button type="button" onClick={() => onSessionActiveChange?.(true)}>
+        Mark terminal active
+      </button>
+      <button type="button" onClick={() => onSessionActiveChange?.(false)}>
+        Mark terminal inactive
+      </button>
+    </div>
   ),
 }));
 
@@ -35,6 +49,7 @@ vi.mock('react-i18next', () => ({
         'actions.pause': 'Pause',
         'actions.kill': 'Kill',
         'terminal.unavailable': 'Terminal unavailable',
+        'terminal.closeBeforePause': 'Close terminal before pause',
         started: `Started ${options?.time ?? ''}`,
         resources: 'Resources',
         runtime: 'Runtime',
@@ -159,5 +174,41 @@ describe('SandboxDetailPage terminal entry', () => {
 
     expect(button).toBeDisabled();
     expect(button).toHaveAttribute('title', 'Terminal unavailable');
+  });
+
+  it('keeps pause enabled while the terminal dialog is open but inactive', async () => {
+    pageMocks.pause.mockResolvedValue(undefined);
+    renderSandboxDetail(sandboxDetail());
+
+    const terminalButton = await screen.findByRole('button', { name: /open terminal/i });
+    await waitFor(() => expect(terminalButton).toBeEnabled());
+    fireEvent.click(terminalButton);
+
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-dialog-open')).toHaveTextContent('true')
+    );
+    expect(screen.getByRole('button', { name: /^pause$/i })).toBeEnabled();
+  });
+
+  it('disables pause only while a terminal session is active', async () => {
+    pageMocks.pause.mockResolvedValue(undefined);
+    renderSandboxDetail(sandboxDetail());
+
+    const terminalButton = await screen.findByRole('button', { name: /open terminal/i });
+    await waitFor(() => expect(terminalButton).toBeEnabled());
+    fireEvent.click(terminalButton);
+    fireEvent.click(screen.getByRole('button', { name: /mark terminal active/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^pause$/i })).toBeDisabled()
+    );
+    const pauseButton = screen.getByRole('button', { name: /^pause$/i });
+    expect(pauseButton).toHaveAttribute('title', 'Close terminal before pause');
+
+    fireEvent.click(pauseButton);
+    expect(pageMocks.pause).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /mark terminal inactive/i }));
+    await waitFor(() => expect(pauseButton).toBeEnabled());
   });
 });

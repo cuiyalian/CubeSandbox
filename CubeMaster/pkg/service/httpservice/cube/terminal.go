@@ -32,6 +32,7 @@ const (
 	terminalContainerRunning      = 1
 	terminalWebsocketReadTimeout  = 90 * time.Second
 	terminalWebsocketWriteTimeout = 30 * time.Second
+	terminalCleanupWaitTimeout    = 12 * time.Second
 )
 
 var terminalUpgrader = websocket.Upgrader{
@@ -155,9 +156,17 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	errCh := make(chan error, 2)
 	done := make(chan struct{})
+	var bridgeWG sync.WaitGroup
 
-	go bridgeWebsocketToTerminal(streamCtx, conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
-	go bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
+	bridgeWG.Add(2)
+	go func() {
+		defer bridgeWG.Done()
+		bridgeWebsocketToTerminal(streamCtx, conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
+	}()
+	go func() {
+		defer bridgeWG.Done()
+		bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
+	}()
 	go func() {
 		<-streamCtx.Done()
 		_ = conn.SetReadDeadline(time.Now())
@@ -172,11 +181,33 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		} else {
 			closeReason = "client_closed"
 		}
+		waitTerminalBridgeDone(ctx, done, terminalCleanupWaitTimeout)
 	case <-ctx.Done():
 		closeReason = ctx.Err().Error()
 	}
 	cancel()
+	waitTerminalBridgeGoroutines(ctx, &bridgeWG, terminalCleanupWaitTimeout)
 	drainTerminalBridgeErrors(ctx, errCh)
+}
+
+func waitTerminalBridgeDone(ctx context.Context, done <-chan struct{}, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-timer.C:
+		log.G(ctx).Warnf("terminal cleanup wait timeout reached")
+	}
+}
+
+func waitTerminalBridgeGoroutines(ctx context.Context, wg *sync.WaitGroup, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	waitTerminalBridgeDone(ctx, done, timeout)
 }
 
 func resolveTerminalTarget(ctx context.Context, requestID, sandboxID, containerID, instanceType string) (*types.SandboxData, *types.ContainerInfo, string, error) {
