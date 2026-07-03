@@ -38,6 +38,8 @@
       "reconnect": "重连",
       "fullscreen": "全屏",
       "exitFullscreen": "退出全屏",
+      "drag": "拖动终端窗口",
+      "resize": "调整终端窗口大小",
       "increaseFont": "增大字号",
       "decreaseFont": "减小字号"
     },

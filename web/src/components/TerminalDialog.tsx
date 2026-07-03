@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -14,6 +14,13 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
 type TerminalStatus = 'idle' | 'connecting' | 'connected' | 'closed' | 'error';
+
+interface TerminalWindowRect {
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+}
 
 interface TerminalDialogProps {
   open: boolean;
@@ -31,6 +38,11 @@ interface TerminalControlFrame {
 
 const encoder = new TextEncoder();
 const closeReleaseTimeoutMs = 15_000;
+const terminalWindowMargin = 8;
+const terminalWindowMinWidth = 560;
+const terminalWindowMinHeight = 360;
+const terminalWindowDefaultWidth = 1080;
+const terminalWindowDefaultHeight = 720;
 
 export function TerminalDialog({
   open,
@@ -53,6 +65,7 @@ export function TerminalDialog({
   const [message, setMessage] = useState('');
   const [fontSize, setFontSize] = useState(13);
   const [fullscreen, setFullscreen] = useState(false);
+  const [windowRect, setWindowRect] = useState<TerminalWindowRect>(() => defaultTerminalWindowRect());
 
   const runningContainers = useMemo(
     () => containers.filter((container) => container.state === 'running'),
@@ -285,7 +298,65 @@ export function TerminalDialog({
 
   useEffect(() => {
     if (open) scheduleResize(80);
+  }, [fullscreen, open, windowRect]);
+
+  useEffect(() => {
+    if (!open || fullscreen) return;
+    const handleWindowResize = () => {
+      setWindowRect((rect) => clampTerminalWindowRect(rect));
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
   }, [fullscreen, open]);
+
+  const startWindowDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (fullscreen || isInteractiveDragTarget(event.target)) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startRect = windowRect;
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      setWindowRect(
+        clampTerminalWindowRect({
+          ...startRect,
+          left: startRect.left + moveEvent.clientX - startX,
+          top: startRect.top + moveEvent.clientY - startY,
+        })
+      );
+    };
+    const onPointerUp = () => {
+      document.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('pointerup', onPointerUp);
+      scheduleResize(0);
+    };
+    document.addEventListener('pointermove', onPointerMove);
+    document.addEventListener('pointerup', onPointerUp, { once: true });
+  };
+
+  const startWindowResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (fullscreen) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startRect = windowRect;
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      setWindowRect(
+        clampTerminalWindowRect({
+          ...startRect,
+          width: startRect.width + moveEvent.clientX - startX,
+          height: startRect.height + moveEvent.clientY - startY,
+        })
+      );
+    };
+    const onPointerUp = () => {
+      document.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('pointerup', onPointerUp);
+      scheduleResize(0);
+    };
+    document.addEventListener('pointermove', onPointerMove);
+    document.addEventListener('pointerup', onPointerUp, { once: true });
+  };
 
   const copySelection = async () => {
     const selection = termRef.current?.getSelection();
@@ -303,13 +374,28 @@ export function TerminalDialog({
         <Dialog.Overlay className="fixed inset-0 z-40 bg-background/70 backdrop-blur-sm data-[state=open]:animate-fade-in" />
         <Dialog.Content
           className={cn(
-            'fixed left-1/2 top-1/2 z-50 flex -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-md border border-border/70 bg-card shadow-2xl',
-            fullscreen
-              ? 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]'
-              : 'h-[min(720px,calc(100vh-2rem))] w-[min(1080px,calc(100vw-2rem))]'
+            'fixed z-50 flex flex-col overflow-hidden rounded-md border border-border/70 bg-card shadow-2xl',
+            fullscreen && 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]'
           )}
+          style={
+            fullscreen
+              ? { left: terminalWindowMargin, top: terminalWindowMargin }
+              : {
+                  left: windowRect.left,
+                  top: windowRect.top,
+                  width: windowRect.width,
+                  height: windowRect.height,
+                }
+          }
         >
-          <div className="flex min-h-12 items-center gap-3 border-b border-border/70 px-4">
+          <div
+            className={cn(
+              'flex min-h-12 items-center gap-3 border-b border-border/70 px-4',
+              fullscreen ? 'cursor-default' : 'cursor-move select-none'
+            )}
+            title={fullscreen ? undefined : t('terminal.actions.drag')}
+            onPointerDown={startWindowDrag}
+          >
             <div className="min-w-0 flex-1">
               <Dialog.Title className="truncate font-mono text-sm font-semibold">
                 {t('terminal.title', { sandboxID })}
@@ -395,6 +481,15 @@ export function TerminalDialog({
               <span className="font-mono">{selectedContainerID || defaultContainerID || sandboxID}</span>
             </div>
           </div>
+          {!fullscreen ? (
+            <button
+              type="button"
+              aria-label={t('terminal.actions.resize')}
+              title={t('terminal.actions.resize')}
+              className="absolute bottom-0 right-0 h-5 w-5 cursor-nwse-resize touch-none border-b-2 border-r-2 border-zinc-500/70 bg-transparent"
+              onPointerDown={startWindowResize}
+            />
+          ) : null}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -445,4 +540,45 @@ function toWebSocketURL(path: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${protocol}//${window.location.host}${normalized}`;
+}
+
+function defaultTerminalWindowRect(): TerminalWindowRect {
+  if (typeof window === 'undefined') {
+    return {
+      width: terminalWindowDefaultWidth,
+      height: terminalWindowDefaultHeight,
+      left: terminalWindowMargin,
+      top: terminalWindowMargin,
+    };
+  }
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const width = Math.min(terminalWindowDefaultWidth, Math.max(320, viewportWidth - 32));
+  const height = Math.min(terminalWindowDefaultHeight, Math.max(320, viewportHeight - 32));
+  return clampTerminalWindowRect({
+    width,
+    height,
+    left: Math.round((viewportWidth - width) / 2),
+    top: Math.round((viewportHeight - height) / 2),
+  });
+}
+
+function clampTerminalWindowRect(rect: TerminalWindowRect): TerminalWindowRect {
+  if (typeof window === 'undefined') return rect;
+  const maxWidth = Math.max(320, window.innerWidth - terminalWindowMargin * 2);
+  const maxHeight = Math.max(320, window.innerHeight - terminalWindowMargin * 2);
+  const minWidth = Math.min(terminalWindowMinWidth, maxWidth);
+  const minHeight = Math.min(terminalWindowMinHeight, maxHeight);
+  const width = Math.min(Math.max(rect.width, minWidth), maxWidth);
+  const height = Math.min(Math.max(rect.height, minHeight), maxHeight);
+  return {
+    width,
+    height,
+    left: Math.min(Math.max(rect.left, terminalWindowMargin), window.innerWidth - width - terminalWindowMargin),
+    top: Math.min(Math.max(rect.top, terminalWindowMargin), window.innerHeight - height - terminalWindowMargin),
+  };
+}
+
+function isInteractiveDragTarget(target: EventTarget): boolean {
+  return target instanceof Element && Boolean(target.closest('button, select, input, textarea, a'));
 }

@@ -94,6 +94,8 @@ vi.mock('react-i18next', () => ({
         'terminal.actions.reconnect': 'Reconnect',
         'terminal.actions.fullscreen': 'Fullscreen',
         'terminal.actions.exitFullscreen': 'Exit fullscreen',
+        'terminal.actions.drag': 'Drag terminal window',
+        'terminal.actions.resize': 'Resize terminal window',
         'terminal.actions.close': 'Close',
       };
       return values[key] ?? key;
@@ -161,6 +163,16 @@ const sandboxContainer = (overrides: Partial<SandboxContainer> = {}): SandboxCon
   type: 'sandbox',
   ...overrides,
 });
+
+function pointerEvent(type: string, clientX: number, clientY: number) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperties(event, {
+    clientX: { value: clientX },
+    clientY: { value: clientY },
+    pointerId: { value: 1 },
+  });
+  return event;
+}
 
 beforeEach(() => {
   terminalMocks.instances.length = 0;
@@ -282,5 +294,42 @@ describe('TerminalDialog', () => {
     expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
     expect(warn).toHaveBeenCalledWith('Ignoring non-JSON terminal control frame', 'not-json');
     warn.mockRestore();
+  });
+
+  it('supports dragging and resizing the terminal window', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1400 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 900 });
+
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const dragHandle = screen.getByTitle('Drag terminal window');
+    const dialog = dragHandle.parentElement as HTMLElement;
+    const initialLeft = Number(dialog.style.left.replace('px', ''));
+    const initialTop = Number(dialog.style.top.replace('px', ''));
+    const initialWidth = Number(dialog.style.width.replace('px', ''));
+    const initialHeight = Number(dialog.style.height.replace('px', ''));
+
+    fireEvent(dragHandle, pointerEvent('pointerdown', 100, 100));
+    fireEvent(document, pointerEvent('pointermove', 140, 125));
+    fireEvent(document, pointerEvent('pointerup', 140, 125));
+
+    await waitFor(() => expect(dialog.style.left).toBe(`${initialLeft + 40}px`));
+    expect(dialog.style.top).toBe(`${initialTop + 25}px`);
+
+    const resizeHandle = screen.getByLabelText('Resize terminal window');
+    fireEvent(resizeHandle, pointerEvent('pointerdown', 200, 200));
+    fireEvent(document, pointerEvent('pointermove', 290, 260));
+    fireEvent(document, pointerEvent('pointerup', 290, 260));
+
+    await waitFor(() => expect(dialog.style.width).toBe(`${initialWidth + 90}px`));
+    expect(dialog.style.height).toBe(`${initialHeight + 60}px`);
   });
 });

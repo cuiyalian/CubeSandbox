@@ -38,6 +38,8 @@
       "reconnect": "Reconnect",
       "fullscreen": "Fullscreen",
       "exitFullscreen": "Exit fullscreen",
+      "drag": "Drag terminal window",
+      "resize": "Resize terminal window",
       "increaseFont": "Increase font size",
       "decreaseFont": "Decrease font size"
     },
