@@ -158,7 +158,7 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 	done := make(chan struct{})
 	var bridgeWG sync.WaitGroup
 
-	bridgeWG.Add(2)
+	bridgeWG.Add(3)
 	go func() {
 		defer bridgeWG.Done()
 		bridgeWebsocketToTerminal(streamCtx, conn, terminalStream, requestID, sessionID, sandboxID, containerID, errCh)
@@ -168,6 +168,7 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
 	}()
 	go func() {
+		defer bridgeWG.Done()
 		<-streamCtx.Done()
 		_ = conn.SetReadDeadline(time.Now())
 	}()

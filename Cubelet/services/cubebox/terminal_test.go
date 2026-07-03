@@ -265,6 +265,30 @@ func TestTerminalDeleteProcessRetriesFailedPrecondition(t *testing.T) {
 	}
 }
 
+func TestTerminalDeleteRetryablePinsContainerdStateMessages(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "process must be stopped",
+			err:  errors.New("current process state: running, process must be stopped before deletion"),
+		},
+		{
+			name: "current process state",
+			err:  errors.New("current process state: running"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !terminalDeleteRetryable(tt.err) {
+				t.Fatalf("terminalDeleteRetryable(%v) = false, want true", tt.err)
+			}
+		})
+	}
+}
+
 func TestTerminalDeleteProcessTreatsNotFoundAsDeleted(t *testing.T) {
 	deleter := &fakeTerminalDeleter{
 		errs: []error{errdefs.ErrNotFound},

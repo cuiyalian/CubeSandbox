@@ -22,7 +22,6 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::state::prune_expired_terminal_tickets;
 use crate::{
     error::{AppError, AppResult},
     logging::{LogEvent, LogLevel},
@@ -34,7 +33,7 @@ use crate::{
 use dashmap::DashMap;
 
 const TERMINAL_TICKET_TTL_SECS: i64 = 60;
-const TERMINAL_WS_MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+const TERMINAL_WS_MAX_MESSAGE_SIZE: usize = 256 * 1024;
 const TERMINAL_UPSTREAM_CLOSE_TIMEOUT_SECS: u64 = 15;
 const SESSION_HEADER: &str = "x-session-token";
 
@@ -93,7 +92,6 @@ pub async fn create_terminal_session(
     let container_id =
         select_terminal_container(&sandbox_id, &detail.containers, requested_container)?;
 
-    prune_expired_tickets(&state);
     let session_id = Uuid::new_v4().to_string();
     let ticket = Uuid::new_v4().simple().to_string();
     let request_id = Uuid::new_v4().to_string();
@@ -218,10 +216,6 @@ fn select_terminal_container(
         .ok_or_else(|| {
             AppError::Conflict("no running container available for terminal".to_string())
         })
-}
-
-fn prune_expired_tickets(state: &AppState) {
-    prune_expired_terminal_tickets(state.terminal_tickets.as_ref(), Utc::now());
 }
 
 async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: WebSocket) {
@@ -764,6 +758,55 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://127.0.0.1:8089")
         );
+    }
+
+    #[tokio::test]
+    async fn build_cubemaster_terminal_url_maps_http_to_ws_and_preserves_query() {
+        let mut config = crate::config::ServerConfig::default();
+        config.cubemaster_url = "http://cubemaster.local:8089/base".to_string();
+        let state = AppState::new(
+            config,
+            crate::logging::arc(crate::logging::noop::NoopLogger),
+        )
+        .await;
+        let ticket = ticket("sandbox-1", Utc::now() + ChronoDuration::seconds(60));
+
+        let url = build_cubemaster_terminal_url(&state, &ticket).expect("URL should build");
+
+        assert_eq!(url.scheme(), "ws");
+        assert_eq!(url.path(), "/cube/sandbox/terminal");
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "sandbox_id")
+                .map(|(_, value)| value.into_owned()),
+            Some("sandbox-1".to_string())
+        );
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "container_id")
+                .map(|(_, value)| value.into_owned()),
+            Some("sandbox-1-container".to_string())
+        );
+    }
+
+    #[test]
+    fn build_cubemaster_terminal_origin_maps_websocket_schemes() {
+        let ws = reqwest::Url::parse("ws://127.0.0.1:8089/cube/sandbox/terminal").unwrap();
+        let wss = reqwest::Url::parse("wss://example.com/cube/sandbox/terminal").unwrap();
+
+        assert_eq!(
+            build_cubemaster_terminal_origin(&ws).unwrap(),
+            "http://127.0.0.1:8089"
+        );
+        assert_eq!(
+            build_cubemaster_terminal_origin(&wss).unwrap(),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn terminal_websocket_message_size_is_bounded_for_terminal_io() {
+        assert_eq!(TERMINAL_WS_MAX_MESSAGE_SIZE, 256 * 1024);
     }
 
     #[test]

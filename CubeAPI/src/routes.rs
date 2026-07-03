@@ -164,13 +164,17 @@ fn build_terminal_routes(state: &AppState) -> Router<AppState> {
         )
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit));
 
+    let ws_route = Router::new()
+        .route(
+            "/sandboxes/:sandboxID/terminal/ws",
+            get(terminal::terminal_ws),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit));
+
     // The session endpoint performs terminal-specific WebUI/API credential
-    // authorization and is rate-limited here. The WebSocket endpoint only
-    // accepts a short-lived one-time ticket, so it cannot use unified_auth.
-    Router::new().merge(session_route).route(
-        "/sandboxes/:sandboxID/terminal/ws",
-        get(terminal::terminal_ws),
-    )
+    // authorization. The WebSocket endpoint accepts a short-lived one-time
+    // ticket, so it cannot use unified_auth, but it is still rate-limited.
+    Router::new().merge(session_route).merge(ws_route)
 }
 
 /// Sandbox-rooted routes that must run on the long (240 s) budget.  Snapshot
@@ -384,14 +388,16 @@ fn apply_http_layers(router: Router<AppState>, timeout: Duration) -> Router<AppS
 
 #[cfg(test)]
 mod tests {
-    use super::build_router;
+    use super::{build_router, build_terminal_routes};
     use crate::{
         config::ServerConfig,
         logging::{arc, noop::NoopLogger},
         state::AppState,
     };
-    use axum::http::StatusCode;
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
     use axum_test::TestServer;
+    use tower::ServiceExt;
 
     async fn test_server() -> TestServer {
         let mut config = ServerConfig::default();
@@ -484,6 +490,41 @@ mod tests {
             .json(&body)
             .await
             .assert_status(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn terminal_websocket_route_is_rate_limited() {
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = "http://127.0.0.1:9".to_string();
+        config.rate_limit_per_sec = 1;
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let router = build_terminal_routes(&state).with_state(state);
+
+        let websocket_request = || {
+            axum::http::Request::builder()
+                .uri("/sandboxes/sandbox-1/terminal/ws?ticket=ticket-1")
+                .header(header::HOST, "127.0.0.1:12088")
+                .header(header::ORIGIN, "http://127.0.0.1:12088")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .expect("websocket request should build")
+        };
+
+        let first = router
+            .clone()
+            .oneshot(websocket_request())
+            .await
+            .expect("router should respond");
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let second = router
+            .oneshot(websocket_request())
+            .await
+            .expect("router should respond");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
