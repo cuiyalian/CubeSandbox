@@ -979,6 +979,23 @@ impl SandBox {
         Ok((code, tm))
     }
 
+    pub async fn delete_paused_container(&mut self, id: &String) -> Result<(u32, DateTime<Utc>)> {
+        {
+            let state = self.state.lock().await;
+            if *state != SandBoxState::Paused {
+                return Err(Error::Other("sandbox not paused".to_string()));
+            }
+        }
+        let mut containers = self.containers.lock().await;
+        match containers.remove(id) {
+            Some(container) => {
+                container.notify_vm_shutdown().await;
+                Ok((0, Utc::now()))
+            }
+            None => Err(Error::NotFoundError(format!("not found container:{}", id))),
+        }
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
