@@ -176,6 +176,15 @@ describe('SandboxDetailPage terminal entry', () => {
     expect(button).toHaveAttribute('title', 'Terminal unavailable');
   });
 
+  it('disables the terminal entry when container metadata is empty', async () => {
+    renderSandboxDetail(sandboxDetail({ containers: [] }));
+
+    const button = await screen.findByRole('button', { name: /open terminal/i });
+
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('title', 'Terminal unavailable');
+  });
+
   it('keeps pause enabled while the terminal dialog is open but inactive', async () => {
     pageMocks.pause.mockResolvedValue(undefined);
     renderSandboxDetail(sandboxDetail());

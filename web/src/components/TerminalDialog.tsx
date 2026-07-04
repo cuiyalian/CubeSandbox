@@ -360,8 +360,12 @@ export function TerminalDialog({
 
   const copySelection = async () => {
     const selection = termRef.current?.getSelection();
-    if (selection) {
-      await navigator.clipboard.writeText(selection);
+    if (selection && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(selection);
+      } catch {
+        // Clipboard access can be unavailable or denied.
+      }
     }
   };
 
@@ -421,6 +425,7 @@ export function TerminalDialog({
                 type="button"
                 variant="ghost"
                 size="icon"
+                aria-label={t('terminal.actions.decreaseFont')}
                 title={t('terminal.actions.decreaseFont')}
                 onClick={() => setFontSize((value) => Math.max(10, value - 1))}
               >
@@ -431,18 +436,27 @@ export function TerminalDialog({
                 type="button"
                 variant="ghost"
                 size="icon"
+                aria-label={t('terminal.actions.increaseFont')}
                 title={t('terminal.actions.increaseFont')}
                 onClick={() => setFontSize((value) => Math.min(20, value + 1))}
               >
                 <Plus size={14} />
               </Button>
-              <Button type="button" variant="ghost" size="icon" title={t('terminal.actions.copy')} onClick={copySelection}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t('terminal.actions.copy')}
+                title={t('terminal.actions.copy')}
+                onClick={copySelection}
+              >
                 <Copy size={14} />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
+                aria-label={t('terminal.actions.reconnect')}
                 title={t('terminal.actions.reconnect')}
                 onClick={() => void connect()}
                 disabled={busy}
@@ -453,13 +467,20 @@ export function TerminalDialog({
                 type="button"
                 variant="ghost"
                 size="icon"
+                aria-label={fullscreen ? t('terminal.actions.exitFullscreen') : t('terminal.actions.fullscreen')}
                 title={fullscreen ? t('terminal.actions.exitFullscreen') : t('terminal.actions.fullscreen')}
                 onClick={() => setFullscreen((value) => !value)}
               >
                 {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
               </Button>
               <Dialog.Close asChild>
-                <Button type="button" variant="ghost" size="icon" title={t('terminal.actions.close')}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={t('terminal.actions.close')}
+                  title={t('terminal.actions.close')}
+                >
                   <X size={14} />
                 </Button>
               </Dialog.Close>

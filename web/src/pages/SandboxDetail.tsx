@@ -101,7 +101,7 @@ export default function SandboxDetailPage() {
   const tone = state === 'paused' || state === 'pausing' ? 'warn' : state === 'running' ? 'ok' : 'mute';
   const entries = logs.data?.logs ?? [];
   const containers = data?.containers ?? [];
-  const hasRunningContainer = containers.length === 0 || containers.some((container) => container.state === 'running');
+  const hasRunningContainer = containers.some((container) => container.state === 'running');
   const terminalDisabled = isLoading || state !== 'running' || !hasRunningContainer;
   const pauseDisabled = pause.isPending || terminalSessionActive;
 
