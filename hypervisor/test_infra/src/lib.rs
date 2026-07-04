@@ -1092,6 +1092,101 @@ impl Guest {
         );
     }
 
+    pub fn start_vsock_passthrough_fd_listener(&self) {
+        // Listen from guest on vsock CID=3 PORT=16
+        self.ssh_command(
+            "rm -f vsock_passfd_log vsock_passfd_socat.log vsock_passfd_socat.pid; sudo sh -c \
+             'socat SOCKET-LISTEN:40:0:x00x00x10x00x00x00x03x00x00x00x00x00x00x00,fork \
+             SYSTEM:\"cat >> vsock_passfd_log; printf GuestReply\" \
+             > vsock_passfd_socat.log 2>&1 & pid=$!; echo $pid > vsock_passfd_socat.pid; \
+             sleep 1; kill -0 $pid'",
+        )
+        .unwrap();
+    }
+
+    pub fn vsock_passthrough_fd_listener_identity(&self) -> String {
+        let identity = self
+            .ssh_command(
+                "sudo sh -c 'pid=$(cat vsock_passfd_socat.pid) || exit 1; \
+                 for fd_path in /proc/$pid/fd/*; do \
+                     target=$(readlink \"$fd_path\") || continue; \
+                     case \"$target\" in \
+                         socket:*) printf \"%s:%s:%s\\n\" \
+                             \"$pid\" \"${fd_path##*/}\" \"$target\";; \
+                     esac; \
+                 done'",
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!identity.is_empty(), "socat has no open socket FD");
+        identity
+    }
+
+    pub fn check_vsock_passthrough_fd_bidirectional(
+        &self,
+        socket: &str,
+        payload: &str,
+        expected_log: &str,
+    ) {
+        // Connect via Unix socket
+        use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = (0..30)
+            .find_map(|_| match UnixStream::connect(socket) {
+                Ok(stream) => Some(stream),
+                Err(_) => {
+                    thread::sleep(Duration::from_secs(1));
+                    None
+                }
+            })
+            .expect("Failed to connect to vsock unix socket within 30 seconds");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+
+        let (fd1, mut fd2) = UnixStream::pair().expect("Failed to create unix socket pair");
+        fd2.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+
+        let iov = [b"passfd 16 stream\n".as_slice()];
+        let fds = [fd1.as_raw_fd()];
+        stream.send_with_fds(&iov, &fds).unwrap();
+        drop(fd1);
+
+        // Read and validate the complete "OK stream <local_port>" response.
+        let mut rsp = String::new();
+        BufReader::new(&mut stream).read_line(&mut rsp).unwrap();
+        let mut fields = rsp.split_whitespace();
+        assert_eq!(fields.next(), Some("OK"));
+        assert_eq!(fields.next(), Some("stream"));
+        fields
+            .next()
+            .expect("passfd response is missing the local port")
+            .parse::<u32>()
+            .expect("passfd response contains an invalid local port");
+        assert_eq!(fields.next(), None, "passfd response has extra fields");
+
+        // Send data to the guest, then close only the write direction so the
+        // guest can reply through the same passed FD.
+        fd2.write_all(payload.as_bytes()).unwrap();
+        fd2.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut reply = String::new();
+        fd2.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "GuestReply");
+
+        let actual_log = self.ssh_command("cat vsock_passfd_log").unwrap();
+        assert_eq!(
+            actual_log.trim(),
+            expected_log,
+            "guest passfd log does not contain the expected payload"
+        );
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn check_nvidia_gpu(&self) {
         // Run CUDA sample to validate it can find the device

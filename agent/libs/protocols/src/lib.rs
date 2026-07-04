@@ -14,3 +14,4 @@ pub mod health;
 pub mod health_ttrpc;
 pub mod oci;
 pub mod types;
+pub const PASSFD_LISTENER_PORT: u32 = 1027;

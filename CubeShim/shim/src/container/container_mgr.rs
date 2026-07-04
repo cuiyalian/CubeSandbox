@@ -34,6 +34,7 @@ pub enum TaskState {
 pub struct ContainerInfo {
     pub id: String,
     pub bundle: String,
+    pub stdin: String,
     pub stdout: String,
     pub stderr: String,
     pub terminal: bool,

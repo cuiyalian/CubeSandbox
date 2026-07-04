@@ -9,9 +9,9 @@
 
 use crate::{read_le_u32, write_le_u32};
 use serde::{Deserialize, Serialize};
-use std::result;
+
 use std::sync::{Arc, Barrier};
-use std::{fmt, io};
+use std::{fmt, io, result};
 use vm_device::interrupt::InterruptSourceGroup;
 use vm_device::BusDevice;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};

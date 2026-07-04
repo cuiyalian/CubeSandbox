@@ -217,6 +217,10 @@ where
                         // A 0-length read means the host stream was closed down. In that case,
                         // we'll ask our peer to shut down the connection. We can neither send nor
                         // receive any more data.
+                        info!(
+                            "vsock: backing stream EOF, sending shutdown: lp={}, pp={}, state={:?}",
+                            self.local_port, self.peer_port, self.state
+                        );
                         self.state = ConnState::LocalClosed;
                         self.expiry = Some(
                             Instant::now() + Duration::from_millis(defs::CONN_SHUTDOWN_TIMEOUT_MS),
@@ -433,9 +437,22 @@ where
     /// Notify the connection about an event (or set of events) that it was interested in.
     ///
     fn notify(&mut self, evset: epoll::Events) {
-        if evset.contains(epoll::Events::EPOLLIN) {
+        let has_hup = evset.contains(epoll::Events::EPOLLHUP);
+        let has_err = evset.contains(epoll::Events::EPOLLERR);
+
+        if has_err {
+            warn!(
+                "vsock: backing stream ERR observed: lp={}, pp={}, state={:?}, evset={:?}",
+                self.local_port, self.peer_port, self.state, evset
+            );
+        }
+
+        if evset.contains(epoll::Events::EPOLLIN) || has_hup {
             // Data can be read from the host stream. Setting a Rw pending indication, so that
             // the muxer will know to call `recv_pkt()` later.
+            // Some passfd backends such as FIFO read ends report writer close as EPOLLHUP
+            // without EPOLLIN. Treat it as readable so recv_pkt() can observe read(0) and
+            // forward a graceful shutdown to the guest.
             self.pending_rx.insert(PendingRx::Rw);
         }
 
@@ -581,15 +598,9 @@ where
         self.state
     }
 
-    /// Send some raw, untracked, data straight to the underlying connected stream.
-    /// Returns: number of bytes written, or the error describing the write failure.
-    ///
-    /// Warning: this will bypass the connection state machine and write directly to the
-    /// underlying stream. No account of this write is kept, which includes bypassing
-    /// vsock flow control.
-    ///
-    pub fn send_bytes_raw(&mut self, buf: &[u8]) -> Result<usize> {
-        self.stream.write(buf).map_err(Error::StreamWrite)
+    /// Get a mutable reference to the underlying stream.
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
     }
 
     /// Send some raw data (a byte-slice) to the host stream.
@@ -1010,6 +1021,21 @@ mod tests {
             ctx.conn.expiry().unwrap()
                 < Instant::now() + Duration::from_millis(defs::CONN_SHUTDOWN_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn test_local_close_on_epoll_hup() {
+        let mut ctx = CsmTestContext::new_established();
+        let mut stream = TestStream::new();
+        stream.read_state = StreamState::Closed;
+        ctx.set_stream(stream);
+
+        ctx.conn.notify(epoll::Events::EPOLLHUP);
+        ctx.recv();
+
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
+        assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND, 0);
+        assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV, 0);
     }
 
     #[test]
