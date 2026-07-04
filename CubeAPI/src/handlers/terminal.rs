@@ -7,7 +7,7 @@ use axum::{
         ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{uri::Authority, HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -142,15 +142,23 @@ pub async fn create_terminal_session(
     ),
     responses(
         (status = 101, description = "WebSocket upgrade"),
-        (status = 401, description = "Invalid or expired ticket", body = ApiError)
+        (status = 401, description = "Invalid or expired ticket", body = ApiError),
+        (status = 403, description = "WebSocket Origin is not allowed", body = ApiError)
     )
 )]
 pub async fn terminal_ws(
     State(state): State<AppState>,
     Path(sandbox_id): Path<String>,
     Query(params): Query<TerminalWsQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> AppResult<impl IntoResponse> {
+    if !terminal_origin_allowed(&headers) {
+        return Err(AppError::Forbidden(
+            "terminal websocket origin is not allowed".to_string(),
+        ));
+    }
+
     let ticket = take_terminal_ticket(
         state.terminal_tickets.as_ref(),
         &params.ticket,
@@ -161,6 +169,42 @@ pub async fn terminal_ws(
     Ok(ws
         .max_message_size(TERMINAL_WS_MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| proxy_terminal_ws(state, ticket, socket)))
+}
+
+fn terminal_origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get("origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Some(host) = headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+
+    let Ok(origin_url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let Ok(host_authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    if !origin_host.eq_ignore_ascii_case(host_authority.host()) {
+        return false;
+    }
+    true
 }
 
 fn take_terminal_ticket(
@@ -758,6 +802,37 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://127.0.0.1:8089")
         );
+    }
+
+    #[test]
+    fn terminal_origin_allowed_requires_same_host_and_port() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:3000".parse().unwrap());
+        headers.insert("origin", "http://127.0.0.1:3000".parse().unwrap());
+
+        assert!(terminal_origin_allowed(&headers));
+
+        // Port mismatch (e.g. Vite proxy) — same hostname is enough
+        headers.insert("origin", "http://127.0.0.1:5173".parse().unwrap());
+        assert!(terminal_origin_allowed(&headers));
+
+        headers.insert("origin", "http://example.com:3000".parse().unwrap());
+        assert!(!terminal_origin_allowed(&headers));
+    }
+
+    #[test]
+    fn terminal_origin_allowed_rejects_missing_or_invalid_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:3000".parse().unwrap());
+
+        assert!(!terminal_origin_allowed(&headers));
+
+        headers.insert("origin", "://bad".parse().unwrap());
+        assert!(!terminal_origin_allowed(&headers));
+
+        headers.remove("host");
+        headers.insert("origin", "http://127.0.0.1:3000".parse().unwrap());
+        assert!(!terminal_origin_allowed(&headers));
     }
 
     #[tokio::test]

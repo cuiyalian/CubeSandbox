@@ -257,7 +257,7 @@ paths:
   /sandboxes/{sandboxID}/terminal/sessions:
     post:
       tags:
-      - handlers::terminal
+      - terminal
       operationId: create_terminal_session
       parameters:
       - name: sandboxID
@@ -300,7 +300,7 @@ paths:
   /sandboxes/{sandboxID}/terminal/ws:
     get:
       tags:
-      - handlers::terminal
+      - terminal
       operationId: terminal_ws
       parameters:
       - name: sandboxID
@@ -1277,3 +1277,5 @@ tags:
   description: Template catalog
 - name: sandboxes
   description: Sandbox lifecycle and logs
+- name: terminal
+  description: Interactive sandbox terminal sessions

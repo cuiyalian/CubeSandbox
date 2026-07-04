@@ -381,6 +381,7 @@ export function TerminalDialog({
             'fixed z-50 flex flex-col overflow-hidden rounded-md border border-border/70 bg-card shadow-2xl',
             fullscreen && 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]'
           )}
+          onInteractOutside={(e) => e.preventDefault()}
           style={
             fullscreen
               ? { left: terminalWindowMargin, top: terminalWindowMargin }

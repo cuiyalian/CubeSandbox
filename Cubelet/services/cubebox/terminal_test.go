@@ -119,12 +119,16 @@ func TestTerminalOutputWriterHandlesEmptyAndSendError(t *testing.T) {
 
 	sendErr := errors.New("send failed")
 	sender.err = sendErr
+	atomic.StoreInt64(&lastActive, 42)
 	n, err = writer.Write([]byte("x"))
 	if !errors.Is(err, sendErr) {
 		t.Fatalf("Write() error = %v, want %v", err, sendErr)
 	}
 	if n != 0 {
 		t.Fatalf("Write() bytes = %d, want 0 on send error", n)
+	}
+	if got := atomic.LoadInt64(&lastActive); got != 42 {
+		t.Fatalf("lastActive = %d, want unchanged value 42 on send error", got)
 	}
 }
 

@@ -18,6 +18,9 @@ pub enum AppError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("bad request: {0}")]
     #[allow(dead_code)]
     BadRequest(String),
@@ -40,6 +43,7 @@ impl IntoResponse for AppError {
         let (status, code, message) = match &self {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, 404, msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, 401, msg.clone()),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, 403, msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, 400, msg.clone()),
             AppError::Internal(e) => (StatusCode::INTERNAL_SERVER_ERROR, 500, e.to_string()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, 409, msg.clone()),

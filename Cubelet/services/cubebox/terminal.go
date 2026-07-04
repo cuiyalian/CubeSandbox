@@ -56,7 +56,6 @@ func (w *terminalOutputWriter) Write(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-	terminalMarkActive(w.lastActive)
 	cp := append([]byte(nil), data...)
 	err := terminalSend(w.stream, w.sendMu, &cubeboxv1.TerminalFrame{
 		Type:        cubeboxv1.TerminalFrame_OUTPUT,
@@ -69,6 +68,7 @@ func (w *terminalOutputWriter) Write(data []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	terminalMarkActive(w.lastActive)
 	return len(data), nil
 }
 
@@ -328,6 +328,7 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		if closeErr := closeProcessIO(); closeErr != nil {
 			log.G(ctx).Warnf("terminal close process IO failed: %v", closeErr)
 		}
+		waitIO()
 		if watcherStarted {
 			select {
 			case <-done:
@@ -345,7 +346,6 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		if deleteErr := deleteProcess(); deleteErr != nil {
 			log.G(ctx).Warnf("terminal delete exec process failed: %v", deleteErr)
 		}
-		waitIO()
 	}()
 
 	statusC, err := process.Wait(ctx)
@@ -389,9 +389,23 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 	watcherStarted = true
 	recov.GoWithRecover(func() {
 		defer close(done)
-		status, ok := <-statusC
-		if !ok {
-			return
+		var status containerd.ExitStatus
+		select {
+		case statusResult, ok := <-statusC:
+			if !ok {
+				return
+			}
+			status = statusResult
+		case <-ctx.Done():
+			select {
+			case statusResult, ok := <-statusC:
+				if !ok {
+					return
+				}
+				status = statusResult
+			case <-time.After(terminalCloseGraceTimeout):
+				return
+			}
 		}
 		code, _, waitErr := status.Result()
 		if waitErr != nil {
