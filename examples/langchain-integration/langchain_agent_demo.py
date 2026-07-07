@@ -1,0 +1,99 @@
+"""LangChain agent running tool-generated Python code inside Cube Sandbox.
+
+Ports the E2B code-execution pattern to Cube Sandbox (E2B-compatible API). The
+agent exposes a single `run_python` tool; every snippet it emits runs inside a
+KVM MicroVM, so the host is never touched by agent-generated code.
+
+What it shows
+-------------
+- A Cube (E2B-compatible) `Sandbox` used as the execution backend for a
+  LangChain tool.
+- A ReAct agent built with LangGraph's `create_react_agent`.
+- The near-zero-refactor story: point `E2B_API_URL` at CubeAPI and the existing
+  E2B code path works unchanged.
+
+Usage
+-----
+    cp .env.example .env   # fill in real values
+    pip install -r requirements.txt
+    python langchain_agent_demo.py
+    python langchain_agent_demo.py --question "Train a linear model and report RMSE."
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+
+from dotenv import load_dotenv
+
+# cube-sandbox runtime patch: envd only serves the "root" user, while the E2B
+# SDK defaults to "user". Force FS ops to root (mirrors the other examples).
+import e2b.envd.rpc as _rpc
+
+_rpc.default_username = "root"
+
+from e2b import Sandbox  # E2B-compatible; talks to CubeAPI via E2B_API_URL
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.prebuilt import create_react_agent
+
+load_dotenv()
+
+
+@tool
+def run_python(code: str) -> str:
+    """Execute a Python snippet inside a Cube Sandbox MicroVM and return stdout/stderr.
+
+    Use this to compute with pandas/numpy/matplotlib, read files under
+    /workspace, or install nothing (the stack is preinstalled in the template).
+
+    The template image pre-seeds /workspace/sales.csv so the default demo
+    question works without external inputs.
+    """
+    sandbox = Sandbox.create(template=os.environ["CUBE_TEMPLATE_ID"], timeout=300)
+    try:
+        sandbox.files.write("/workspace/_agent_code.py", code)
+        res = sandbox.commands.run(
+            "python3 /workspace/_agent_code.py", user="root", timeout=120
+        )
+        out: list[str] = []
+        if res.stdout:
+            out.append(res.stdout)
+        if res.stderr:
+            out.append("stderr:\n" + res.stderr)
+        return "\n".join(out) or "(no output)"
+    finally:
+        sandbox.kill()
+
+
+def build_agent():
+    llm = ChatOpenAI(
+        model=os.getenv("CHAT_MODEL", "deepseek-v3"),
+        api_key=os.getenv("OPENAI_API_KEY") or os.getenv("TOKENHUB_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
+        temperature=0,
+    )
+    return create_react_agent(llm, [run_python])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--question",
+        default=(
+            "Load sales.csv from /workspace, compute total revenue per month, "
+            "and plot a line chart saved to /workspace/revenue.png."
+        ),
+        help="The task given to the LangChain agent.",
+    )
+    args = parser.parse_args()
+
+    agent = build_agent()
+    result = agent.invoke({"messages": [HumanMessage(content=args.question)]})
+    print(result["messages"][-1].content)
+
+
+if __name__ == "__main__":
+    main()
