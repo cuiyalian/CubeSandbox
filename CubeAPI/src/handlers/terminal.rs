@@ -12,7 +12,7 @@ use axum::{
     Json,
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -36,6 +36,8 @@ const TERMINAL_TICKET_TTL_SECS: i64 = 60;
 const TERMINAL_WS_MAX_MESSAGE_SIZE: usize = 256 * 1024;
 const TERMINAL_UPSTREAM_CLOSE_TIMEOUT_SECS: u64 = 15;
 const SESSION_HEADER: &str = "x-session-token";
+const TERMINAL_OPERATOR_HEADER: &str = "X-Cube-Terminal-Operator";
+const TERMINAL_CONNECTION_LOST_MESSAGE: &str = "terminal connection lost; reconnect to try again";
 
 #[derive(Debug, Deserialize)]
 pub struct TerminalWsQuery {
@@ -303,7 +305,7 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
         }
     };
 
-    let upstream_request = match build_cubemaster_terminal_request(&upstream_url) {
+    let upstream_request = match build_cubemaster_terminal_request(&upstream_url, &operator) {
         Ok(request) => request,
         Err(err) => {
             tracing::error!(error = %err, url = %upstream_url, "failed to build CubeMaster terminal websocket request");
@@ -385,7 +387,13 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
                 Ok(message) => message,
                 Err(err) => {
                     tracing::debug!(error = %err, "terminal websocket read from CubeMaster failed");
-                    break;
+                    send_terminal_client_error(
+                        &mut client_tx,
+                        &session_id,
+                        TERMINAL_CONNECTION_LOST_MESSAGE,
+                    )
+                    .await;
+                    return "upstream_read_error";
                 }
             };
             let client_message = match message {
@@ -395,14 +403,15 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
                 UpstreamMessage::Pong(data) => ClientMessage::Pong(data),
                 UpstreamMessage::Close(_) => {
                     let _ = client_tx.send(ClientMessage::Close(None)).await;
-                    break;
+                    return "upstream_closed";
                 }
                 UpstreamMessage::Frame(_) => continue,
             };
             if client_tx.send(client_message).await.is_err() {
-                break;
+                return "client_write_error";
             }
         }
+        "upstream_closed"
     };
 
     tokio::pin!(client_to_upstream);
@@ -416,7 +425,7 @@ async fn proxy_terminal_ws(state: AppState, ticket: TerminalTicket, mut socket: 
             ).await;
             "client_closed"
         },
-        _ = &mut upstream_to_client => "upstream_closed",
+        reason = &mut upstream_to_client => reason,
     };
 
     log_terminal_access(
@@ -452,14 +461,30 @@ async fn log_terminal_access(
 }
 
 async fn send_terminal_ws_error(socket: &mut WebSocket, session_id: &str, message: &str) {
-    let payload = serde_json::json!({
+    let payload = terminal_error_payload(session_id, message);
+    let _ = socket.send(ClientMessage::Text(payload)).await;
+    let _ = socket.send(ClientMessage::Close(None)).await;
+}
+
+async fn send_terminal_client_error<S>(sink: &mut S, session_id: &str, message: &str)
+where
+    S: Sink<ClientMessage> + Unpin,
+{
+    let _ = sink
+        .send(ClientMessage::Text(terminal_error_payload(
+            session_id, message,
+        )))
+        .await;
+    let _ = sink.send(ClientMessage::Close(None)).await;
+}
+
+fn terminal_error_payload(session_id: &str, message: &str) -> String {
+    serde_json::json!({
         "type": "error",
         "message": message,
         "sessionID": session_id,
     })
-    .to_string();
-    let _ = socket.send(ClientMessage::Text(payload)).await;
-    let _ = socket.send(ClientMessage::Close(None)).await;
+    .to_string()
 }
 
 fn build_cubemaster_terminal_url(
@@ -490,13 +515,35 @@ fn build_cubemaster_terminal_url(
 
 fn build_cubemaster_terminal_request(
     url: &reqwest::Url,
+    operator: &str,
 ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
     let mut request = url.as_str().into_client_request()?;
     let origin = build_cubemaster_terminal_origin(url)?;
     request
         .headers_mut()
         .insert("Origin", HeaderValue::from_str(&origin)?);
+    if let Some(operator) = terminal_operator_header_value(operator) {
+        request
+            .headers_mut()
+            .insert(TERMINAL_OPERATOR_HEADER, operator);
+    }
     Ok(request)
+}
+
+fn terminal_operator_header_value(operator: &str) -> Option<HeaderValue> {
+    let sanitized: String = operator
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if sanitized.is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&sanitized).ok()
+    }
 }
 
 fn build_cubemaster_terminal_origin(url: &reqwest::Url) -> anyhow::Result<String> {
@@ -652,6 +699,23 @@ fn non_empty_terminal_operator(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureLogger {
+        events: Arc<Mutex<Vec<LogEvent>>>,
+    }
+
+    #[async_trait]
+    impl crate::logging::Logger for CaptureLogger {
+        async fn log(&self, event: LogEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+    }
 
     fn ticket(sandbox_id: &str, expires_at: chrono::DateTime<Utc>) -> TerminalTicket {
         TerminalTicket {
@@ -789,11 +853,12 @@ mod tests {
     }
 
     #[test]
-    fn build_cubemaster_terminal_request_sets_matching_origin() {
+    fn build_cubemaster_terminal_request_sets_origin_and_operator_header() {
         let url = reqwest::Url::parse("ws://127.0.0.1:8089/cube/sandbox/terminal")
             .expect("URL should parse");
 
-        let request = build_cubemaster_terminal_request(&url).expect("request should be built");
+        let request =
+            build_cubemaster_terminal_request(&url, "operator-1").expect("request should be built");
 
         assert_eq!(
             request
@@ -802,10 +867,26 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://127.0.0.1:8089")
         );
+        assert_eq!(
+            request
+                .headers()
+                .get(TERMINAL_OPERATOR_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("operator-1")
+        );
     }
 
     #[test]
-    fn terminal_origin_allowed_requires_same_host_and_port() {
+    fn terminal_operator_header_value_sanitizes_invalid_header_characters() {
+        let value = terminal_operator_header_value(" alice\n bob ")
+            .expect("sanitized operator should produce a header value");
+
+        assert_eq!(value.to_str().ok(), Some("alice bob"));
+        assert!(terminal_operator_header_value("\n\t").is_none());
+    }
+
+    #[test]
+    fn terminal_origin_allowed_accepts_same_host_with_proxy_port_mismatch() {
         let mut headers = HeaderMap::new();
         headers.insert("host", "127.0.0.1:3000".parse().unwrap());
         headers.insert("origin", "http://127.0.0.1:3000".parse().unwrap());
@@ -818,6 +899,47 @@ mod tests {
 
         headers.insert("origin", "http://example.com:3000".parse().unwrap());
         assert!(!terminal_origin_allowed(&headers));
+    }
+
+    #[tokio::test]
+    async fn log_terminal_access_records_metadata_only() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let logger = CaptureLogger {
+            events: events.clone(),
+        };
+        let state = AppState::new(
+            crate::config::ServerConfig::default(),
+            crate::logging::arc(logger),
+        )
+        .await;
+
+        log_terminal_access(
+            &state,
+            "terminal.closed",
+            "sandbox-1",
+            "container-1",
+            "session-1",
+            "operator-1",
+            Some("upstream_read_error"),
+        )
+        .await;
+
+        let events = events.lock().unwrap();
+        let event = events
+            .first()
+            .expect("terminal audit event should be logged");
+        assert_eq!(event.event, "terminal.closed");
+        assert_eq!(
+            event.fields.get("operator").and_then(Value::as_str),
+            Some("operator-1")
+        );
+        assert_eq!(
+            event.fields.get("close_reason").and_then(Value::as_str),
+            Some("upstream_read_error")
+        );
+        for sensitive_field in ["ticket", "command", "input", "data"] {
+            assert!(!event.fields.contains_key(sensitive_field));
+        }
     }
 
     #[test]
