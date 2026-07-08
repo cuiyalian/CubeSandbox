@@ -49,8 +49,16 @@
       "connected": "已连接",
       "closed": "已断开",
       "error": "连接失败",
+      "connectionLost": "终端连接已丢失，请重新连接后重试。",
+      "reconnecting": "终端连接已丢失，正在重连… ({{attempt}}/{{max}})",
+      "sessionLimit": "终端会话数量已达上限，请关闭其他终端后重试。",
       "protocolError": "终端协议错误",
       "exited": "已退出, 退出码 {{code}}"
+    },
+    "tabs": {
+      "new": "新建终端会话",
+      "close": "关闭 {{label}}",
+      "label": "{{container}} #{{index}}"
     },
     "closeBeforePause": "暂停沙箱前请先关闭终端。"
   },

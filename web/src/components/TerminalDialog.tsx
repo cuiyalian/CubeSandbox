@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -13,7 +13,7 @@ import { sandboxApi, type SandboxContainer } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
-type TerminalStatus = 'idle' | 'connecting' | 'connected' | 'closed' | 'error';
+type TerminalStatus = 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'closed' | 'error';
 
 interface TerminalWindowRect {
   width: number;
@@ -36,13 +36,43 @@ interface TerminalControlFrame {
   exitCode?: number;
 }
 
+interface TerminalSessionState {
+  id: string;
+  sequence: number;
+  containerID: string;
+  status: TerminalStatus;
+  message: string;
+  reconnectAttempt: number;
+  reconnectToken: number;
+  copyToken: number;
+}
+
+interface TerminalSessionPaneProps {
+  session: TerminalSessionState;
+  active: boolean;
+  sandboxID: string;
+  fontSize: number;
+  layoutVersion: string;
+  onStatusChange: (
+    id: string,
+    status: TerminalStatus,
+    message: string,
+    reconnectAttempt: number
+  ) => void;
+  t: (key: string, options?: Record<string, unknown>) => string;
+}
+
 const encoder = new TextEncoder();
-const closeReleaseTimeoutMs = 15_000;
 const terminalWindowMargin = 8;
 const terminalWindowMinWidth = 560;
 const terminalWindowMinHeight = 360;
 const terminalWindowDefaultWidth = 1080;
 const terminalWindowDefaultHeight = 720;
+const terminalMaxReconnectAttempts = 5;
+const terminalReconnectBaseDelayMs = 1000;
+const terminalReconnectMaxDelayMs = 15_000;
+const terminalMaxSessionsPerSandbox = 5;
+const terminalCleanCloseCodes = new Set([1000, 1001]);
 
 export function TerminalDialog({
   open,
@@ -53,16 +83,10 @@ export function TerminalDialog({
 }: TerminalDialogProps) {
   const { t } = useTranslation('sandboxDetail');
   const tr = (key: string, options?: Record<string, unknown>) => t(key as any, options as any);
-  const [terminalHostElement, setTerminalHostElement] = useState<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
-  const socketGenerationRef = useRef(0);
-  const pingTimerRef = useRef<number | null>(null);
-  const resizeFrameRef = useRef<number | null>(null);
-  const resizeTimerRef = useRef<number | null>(null);
-  const [status, setStatus] = useState<TerminalStatus>('idle');
-  const [message, setMessage] = useState('');
+  const terminalSessionSequenceRef = useRef(0);
+  const initialSessionCreatedRef = useRef(false);
+  const [sessions, setSessions] = useState<TerminalSessionState[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState('');
   const [fontSize, setFontSize] = useState(13);
   const [fullscreen, setFullscreen] = useState(false);
   const [windowRect, setWindowRect] = useState<TerminalWindowRect>(() => defaultTerminalWindowRect());
@@ -80,225 +104,119 @@ export function TerminalDialog({
   }, [runningContainers, sandboxID]);
   const [selectedContainerID, setSelectedContainerID] = useState('');
 
-  useEffect(() => {
-    if (open) {
-      setSelectedContainerID((current) => current || defaultContainerID);
-    }
-  }, [defaultContainerID, open]);
-
-  const clearPingTimer = () => {
-    if (pingTimerRef.current != null) {
-      window.clearInterval(pingTimerRef.current);
-      pingTimerRef.current = null;
-    }
-  };
-
-  const closeSocket = () => {
-    const closeGeneration = socketGenerationRef.current + 1;
-    socketGenerationRef.current = closeGeneration;
-    clearPingTimer();
-    const socket = socketRef.current;
-    socketRef.current = null;
-    if (!socket) {
-      onSessionActiveChange?.(false);
-      return;
-    }
-    const releaseSession = () => {
-      if (socketGenerationRef.current === closeGeneration) {
-        onSessionActiveChange?.(false);
-      }
-    };
-    if (socket.readyState === WebSocket.CLOSED) {
-      releaseSession();
-      return;
-    }
-    const releaseTimer = window.setTimeout(releaseSession, closeReleaseTimeoutMs);
-    const previousOnClose = socket.onclose;
-    socket.onclose = (event) => {
-      window.clearTimeout(releaseTimer);
-      previousOnClose?.call(socket, event);
-      releaseSession();
-    };
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: 'close' }));
-      socket.close();
-    } else {
-      socket.close();
-    }
-  };
-
-  const cancelScheduledResize = () => {
-    if (resizeFrameRef.current != null) {
-      window.cancelAnimationFrame(resizeFrameRef.current);
-      resizeFrameRef.current = null;
-    }
-    if (resizeTimerRef.current != null) {
-      window.clearTimeout(resizeTimerRef.current);
-      resizeTimerRef.current = null;
-    }
-  };
-
-  const sendResize = () => {
-    const term = termRef.current;
-    const fit = fitRef.current;
-    const socket = socketRef.current;
-    if (!term || !fit) return;
-    fit.fit();
-    if (socket?.readyState === WebSocket.OPEN && term.rows > 0 && term.cols > 0) {
-      socket.send(JSON.stringify({ type: 'resize', rows: term.rows, cols: term.cols }));
-    }
-  };
-
-  const scheduleResize = (delayMs = 100) => {
-    cancelScheduledResize();
-    if (delayMs <= 0) {
-      resizeFrameRef.current = window.requestAnimationFrame(() => {
-        resizeFrameRef.current = null;
-        sendResize();
-      });
-      return;
-    }
-    resizeTimerRef.current = window.setTimeout(() => {
-      resizeTimerRef.current = null;
-      resizeFrameRef.current = window.requestAnimationFrame(() => {
-        resizeFrameRef.current = null;
-        sendResize();
-      });
-    }, delayMs);
-  };
-
-  const connect = async () => {
-    const term = termRef.current;
-    if (!term || !sandboxID) return;
-
-    closeSocket();
-    const generation = socketGenerationRef.current + 1;
-    socketGenerationRef.current = generation;
-    onSessionActiveChange?.(true);
-    setStatus('connecting');
-    setMessage(t('terminal.status.connecting'));
-    term.reset();
-
-    try {
-      const containerID = selectedContainerID || defaultContainerID;
-      const session = await sandboxApi.createTerminalSession(
-        sandboxID,
-        containerID ? { containerID } : {}
+  const containerName = useCallback(
+    (containerID: string) => {
+      return (
+        runningContainers.find((container) => container.containerID === containerID)?.name ||
+        containerID ||
+        sandboxID
       );
-      if (socketGenerationRef.current !== generation) return;
-      const socket = new WebSocket(toWebSocketURL(session.websocketURL));
-      socket.binaryType = 'arraybuffer';
-      socketRef.current = socket;
+    },
+    [runningContainers, sandboxID]
+  );
 
-      socket.onopen = () => {
-        if (socketGenerationRef.current !== generation) return;
-        setStatus('connected');
-        setMessage(t('terminal.status.connected'));
-        scheduleResize(0);
-        clearPingTimer();
-        pingTimerRef.current = window.setInterval(() => {
-          if (socketGenerationRef.current === generation && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'ping' }));
-          }
-        }, 30_000);
-        term.focus();
+  const addSession = useCallback(
+    (containerID?: string) => {
+      const resolvedContainerID = containerID || selectedContainerID || defaultContainerID;
+      if (!resolvedContainerID || sessions.length >= terminalMaxSessionsPerSandbox) return;
+
+      const sequence = terminalSessionSequenceRef.current + 1;
+      terminalSessionSequenceRef.current = sequence;
+      const session: TerminalSessionState = {
+        id: `terminal-session-${sequence}`,
+        sequence,
+        containerID: resolvedContainerID,
+        status: 'idle',
+        message: '',
+        reconnectAttempt: 0,
+        reconnectToken: 0,
+        copyToken: 0,
       };
 
-      socket.onmessage = (event) => {
-        if (socketGenerationRef.current !== generation) return;
-        if (typeof event.data === 'string') {
-          handleControlFrame(event.data, term, setStatus, setMessage, tr, onSessionActiveChange);
-          return;
-        }
-        if (event.data instanceof ArrayBuffer) {
-          term.write(new Uint8Array(event.data));
-          return;
-        }
-      };
+      setSessions((current) => {
+        if (current.length >= terminalMaxSessionsPerSandbox) return current;
+        return [...current, session];
+      });
+      setActiveSessionId(session.id);
+    },
+    [defaultContainerID, selectedContainerID, sessions.length]
+  );
 
-      socket.onerror = () => {
-        if (socketGenerationRef.current !== generation) return;
-        onSessionActiveChange?.(false);
-        setStatus('error');
-        setMessage(t('terminal.status.error'));
-      };
-
-      socket.onclose = () => {
-        if (socketGenerationRef.current !== generation) return;
-        clearPingTimer();
-        socketRef.current = null;
-        onSessionActiveChange?.(false);
-        setStatus((current) => (current === 'error' ? current : 'closed'));
-        setMessage((current) => current || t('terminal.status.closed'));
-      };
-    } catch (error) {
-      if (socketGenerationRef.current !== generation) return;
+  useEffect(() => {
+    if (!open) {
+      initialSessionCreatedRef.current = false;
+      setSessions([]);
+      setActiveSessionId('');
       onSessionActiveChange?.(false);
-      setStatus('error');
-      setMessage(error instanceof Error ? error.message : t('terminal.status.error'));
+      return;
+    }
+    if (!initialSessionCreatedRef.current && sessions.length === 0 && defaultContainerID) {
+      initialSessionCreatedRef.current = true;
+      addSession(defaultContainerID);
+    }
+  }, [addSession, defaultContainerID, onSessionActiveChange, open, sessions.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedContainerID((current) => {
+      if (current && runningContainers.some((container) => container.containerID === current)) {
+        return current;
+      }
+      return defaultContainerID;
+    });
+  }, [defaultContainerID, open, runningContainers]);
+
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    if (!sessions.some((session) => session.id === activeSessionId)) {
+      setActiveSessionId(sessions[0].id);
+    }
+  }, [activeSessionId, sessions]);
+
+  const hasActiveSession = useMemo(() => sessions.some((session) => terminalSessionIsActive(session.status)), [sessions]);
+  useEffect(() => {
+    onSessionActiveChange?.(hasActiveSession);
+  }, [hasActiveSession, onSessionActiveChange]);
+
+  const updateSessionStatus = useCallback(
+    (id: string, status: TerminalStatus, message: string, reconnectAttempt: number) => {
+      setSessions((current) =>
+        current.map((session) =>
+          session.id === id ? { ...session, status, message, reconnectAttempt } : session
+        )
+      );
+    },
+    []
+  );
+
+  const closeSession = (id: string) => {
+    const index = sessions.findIndex((session) => session.id === id);
+    const nextSessions = sessions.filter((session) => session.id !== id);
+    setSessions(nextSessions);
+    if (activeSessionId === id) {
+      setActiveSessionId(nextSessions[Math.min(index, nextSessions.length - 1)]?.id ?? '');
     }
   };
 
-  useEffect(() => {
-    if (!open || !terminalHostElement) return;
+  const requestActiveSessionReconnect = () => {
+    if (!activeSessionId) return;
+    setSessions((current) =>
+      current.map((session) =>
+        session.id === activeSessionId
+          ? { ...session, reconnectToken: session.reconnectToken + 1 }
+          : session
+      )
+    );
+  };
 
-    const term = new Terminal({
-      cursorBlink: true,
-      convertEol: true,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace',
-      fontSize,
-      scrollback: 5000,
-      theme: {
-        background: '#09090b',
-        foreground: '#e4e4e7',
-        cursor: '#f4f4f5',
-        selectionBackground: '#3f3f46',
-      },
-    });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
-    term.open(terminalHostElement);
-    termRef.current = term;
-    fitRef.current = fit;
-
-    const dataDisposable = term.onData((data) => {
-      const socket = socketRef.current;
-      if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(encoder.encode(data));
-      }
-    });
-    const observer = new ResizeObserver(() => scheduleResize());
-    observer.observe(terminalHostElement);
-    scheduleResize(0);
-    void connect();
-
-    return () => {
-      closeSocket();
-      cancelScheduledResize();
-      observer.disconnect();
-      dataDisposable.dispose();
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
-      setStatus('idle');
-      setMessage('');
-    };
-    // The terminal lifecycle is bound to dialog open/close. Reconnect handles
-    // container changes explicitly so it does not recreate the xterm instance.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, terminalHostElement]);
-
-  useEffect(() => {
-    const term = termRef.current;
-    if (!term) return;
-    term.options.fontSize = fontSize;
-    scheduleResize(0);
-  }, [fontSize]);
-
-  useEffect(() => {
-    if (open) scheduleResize(80);
-  }, [fullscreen, open, windowRect]);
+  const requestActiveSessionCopy = () => {
+    if (!activeSessionId) return;
+    setSessions((current) =>
+      current.map((session) =>
+        session.id === activeSessionId ? { ...session, copyToken: session.copyToken + 1 } : session
+      )
+    );
+  };
 
   useEffect(() => {
     if (!open || fullscreen) return;
@@ -327,7 +245,6 @@ export function TerminalDialog({
     const onPointerUp = () => {
       document.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('pointerup', onPointerUp);
-      scheduleResize(0);
     };
     document.addEventListener('pointermove', onPointerMove);
     document.addEventListener('pointerup', onPointerUp, { once: true });
@@ -352,25 +269,19 @@ export function TerminalDialog({
     const onPointerUp = () => {
       document.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('pointerup', onPointerUp);
-      scheduleResize(0);
     };
     document.addEventListener('pointermove', onPointerMove);
     document.addEventListener('pointerup', onPointerUp, { once: true });
   };
 
-  const copySelection = async () => {
-    const selection = termRef.current?.getSelection();
-    if (selection && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(selection);
-      } catch {
-        // Clipboard access can be unavailable or denied.
-      }
-    }
-  };
-
-  const connected = status === 'connected';
-  const busy = status === 'connecting';
+  const activeSession = sessions.find((session) => session.id === activeSessionId) ?? sessions[0];
+  const canAddSession = Boolean(defaultContainerID) && sessions.length < terminalMaxSessionsPerSandbox;
+  const activeStatus = activeSession?.status ?? 'idle';
+  const activeBusy = activeStatus === 'connecting' || activeStatus === 'reconnecting';
+  const activeConnected = activeStatus === 'connected';
+  const activeContainerID = activeSession?.containerID || selectedContainerID || defaultContainerID || sandboxID;
+  const activeMessage = activeSession?.message || t(`terminal.status.${activeStatus}`);
+  const layoutVersion = `${fullscreen}:${windowRect.left}:${windowRect.top}:${windowRect.width}:${windowRect.height}`;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -401,17 +312,77 @@ export function TerminalDialog({
             title={fullscreen ? undefined : t('terminal.actions.drag')}
             onPointerDown={startWindowDrag}
           >
-            <div className="min-w-0 flex-1">
-              <Dialog.Title className="truncate font-mono text-sm font-semibold">
-                {t('terminal.title', { sandboxID })}
-              </Dialog.Title>
-              <Dialog.Description className="sr-only">{t('terminal.description')}</Dialog.Description>
+            <Dialog.Title className="max-w-[220px] shrink-0 truncate font-mono text-sm font-semibold">
+              {t('terminal.title', { sandboxID })}
+            </Dialog.Title>
+            <Dialog.Description className="sr-only">{t('terminal.description')}</Dialog.Description>
+            <div role="tablist" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1">
+              {sessions.map((session) => {
+                const label = tr('terminal.tabs.label', {
+                  container: containerName(session.containerID),
+                  index: session.sequence,
+                });
+                const active = session.id === activeSessionId;
+                return (
+                  <div
+                    key={session.id}
+                    className={cn(
+                      'flex h-8 min-w-[9rem] max-w-[14rem] items-center rounded-md border border-border bg-background/70 text-xs',
+                      active && 'border-primary/70 bg-primary/10 text-foreground'
+                    )}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      title={label}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2 text-left"
+                      onClick={() => setActiveSessionId(session.id)}
+                    >
+                      <span
+                        className={cn(
+                          'h-2 w-2 shrink-0 rounded-full',
+                          session.status === 'connected'
+                            ? 'bg-cube-ok'
+                            : session.status === 'error'
+                              ? 'bg-cube-err'
+                              : 'bg-cube-warn'
+                        )}
+                      />
+                      <span className="truncate">{label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={tr('terminal.tabs.close', { label })}
+                      title={tr('terminal.tabs.close', { label })}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        closeSession(session.id);
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t('terminal.tabs.new')}
+                title={t('terminal.tabs.new')}
+                onClick={() => addSession()}
+                disabled={!canAddSession}
+              >
+                <Plus size={14} />
+              </Button>
             </div>
             {runningContainers.length > 1 ? (
               <select
                 value={selectedContainerID || defaultContainerID}
                 onChange={(event) => setSelectedContainerID(event.target.value)}
-                disabled={connected || busy}
+                disabled={!canAddSession}
                 className="h-8 max-w-[220px] rounded-md border border-border bg-background px-2 text-xs text-foreground"
               >
                 {runningContainers.map((container) => (
@@ -449,7 +420,8 @@ export function TerminalDialog({
                 size="icon"
                 aria-label={t('terminal.actions.copy')}
                 title={t('terminal.actions.copy')}
-                onClick={copySelection}
+                onClick={requestActiveSessionCopy}
+                disabled={!activeSession}
               >
                 <Copy size={14} />
               </Button>
@@ -459,10 +431,10 @@ export function TerminalDialog({
                 size="icon"
                 aria-label={t('terminal.actions.reconnect')}
                 title={t('terminal.actions.reconnect')}
-                onClick={() => void connect()}
-                disabled={busy}
+                onClick={requestActiveSessionReconnect}
+                disabled={!activeSession || activeBusy}
               >
-                <RefreshCw size={14} className={cn(busy && 'animate-spin')} />
+                <RefreshCw size={14} className={cn(activeBusy && 'animate-spin')} />
               </Button>
               <Button
                 type="button"
@@ -489,18 +461,37 @@ export function TerminalDialog({
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col bg-[#09090b]">
-            <div ref={setTerminalHostElement} className="min-h-0 flex-1 p-2 [&_.xterm]:h-full" />
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              {sessions.length > 0 ? (
+                sessions.map((session) => (
+                  <TerminalSessionPane
+                    key={session.id}
+                    session={session}
+                    active={session.id === activeSessionId}
+                    sandboxID={sandboxID}
+                    fontSize={fontSize}
+                    layoutVersion={layoutVersion}
+                    onStatusChange={updateSessionStatus}
+                    t={tr}
+                  />
+                ))
+              ) : (
+                <div className="flex min-h-0 flex-1 items-center justify-center p-2 text-xs text-zinc-500">
+                  {t('terminal.status.idle')}
+                </div>
+              )}
+            </div>
             <div className="flex h-8 items-center justify-between border-t border-zinc-800 px-3 text-xs text-zinc-400">
-              <span className="flex items-center gap-2">
+              <span className="flex min-w-0 items-center gap-2">
                 <span
                   className={cn(
-                    'h-2 w-2 rounded-full',
-                    connected ? 'bg-cube-ok' : status === 'error' ? 'bg-cube-err' : 'bg-cube-warn'
+                    'h-2 w-2 shrink-0 rounded-full',
+                    activeConnected ? 'bg-cube-ok' : activeStatus === 'error' ? 'bg-cube-err' : 'bg-cube-warn'
                   )}
                 />
-                {message || t(`terminal.status.${status}`)}
+                <span className="truncate">{activeMessage}</span>
               </span>
-              <span className="font-mono">{selectedContainerID || defaultContainerID || sandboxID}</span>
+              <span className="ml-3 shrink-0 font-mono">{activeContainerID}</span>
             </div>
           </div>
           {!fullscreen ? (
@@ -518,13 +509,334 @@ export function TerminalDialog({
   );
 }
 
+function TerminalSessionPane({
+  session,
+  active,
+  sandboxID,
+  fontSize,
+  layoutVersion,
+  onStatusChange,
+  t,
+}: TerminalSessionPaneProps) {
+  const [terminalHostElement, setTerminalHostElement] = useState<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const socketGenerationRef = useRef(0);
+  const pingTimerRef = useRef<number | null>(null);
+  const resizeFrameRef = useRef<number | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const statusRef = useRef<TerminalStatus>('idle');
+  const messageRef = useRef('');
+  const reconnectTokenRef = useRef(session.reconnectToken);
+  const copyTokenRef = useRef(session.copyToken);
+
+  const setTerminalStatus = (
+    nextStatus: TerminalStatus,
+    nextMessage = '',
+    reconnectAttempt = reconnectAttemptRef.current
+  ) => {
+    statusRef.current = nextStatus;
+    messageRef.current = nextMessage;
+    onStatusChange(session.id, nextStatus, nextMessage, reconnectAttempt);
+  };
+
+  const setTerminalMessage = (nextMessage: string) => {
+    messageRef.current = nextMessage;
+    onStatusChange(session.id, statusRef.current, nextMessage, reconnectAttemptRef.current);
+  };
+
+  const clearPingTimer = () => {
+    if (pingTimerRef.current != null) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+  };
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimerRef.current != null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  };
+
+  const closeSocket = () => {
+    socketGenerationRef.current += 1;
+    clearPingTimer();
+    const socket = socketRef.current;
+    socketRef.current = null;
+    if (!socket || socket.readyState === WebSocket.CLOSED) return;
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'close' }));
+    }
+    socket.close();
+  };
+
+  const cancelScheduledResize = () => {
+    if (resizeFrameRef.current != null) {
+      window.cancelAnimationFrame(resizeFrameRef.current);
+      resizeFrameRef.current = null;
+    }
+    if (resizeTimerRef.current != null) {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
+    }
+  };
+
+  const sendResize = () => {
+    const term = termRef.current;
+    const fit = fitRef.current;
+    const socket = socketRef.current;
+    if (!term || !fit || !terminalHostElement) return;
+    fit.fit();
+    if (socket?.readyState === WebSocket.OPEN && term.rows > 0 && term.cols > 0) {
+      socket.send(JSON.stringify({ type: 'resize', rows: term.rows, cols: term.cols }));
+    }
+  };
+
+  const scheduleResize = (delayMs = 100) => {
+    cancelScheduledResize();
+    if (delayMs <= 0) {
+      resizeFrameRef.current = window.requestAnimationFrame(() => {
+        resizeFrameRef.current = null;
+        sendResize();
+      });
+      return;
+    }
+    resizeTimerRef.current = window.setTimeout(() => {
+      resizeTimerRef.current = null;
+      resizeFrameRef.current = window.requestAnimationFrame(() => {
+        resizeFrameRef.current = null;
+        sendResize();
+      });
+    }, delayMs);
+  };
+
+  function scheduleReconnect() {
+    clearReconnectTimer();
+    if (statusRef.current === 'closed' || statusRef.current === 'error') return;
+
+    const nextAttempt = reconnectAttemptRef.current + 1;
+    if (nextAttempt > terminalMaxReconnectAttempts) {
+      reconnectAttemptRef.current = terminalMaxReconnectAttempts;
+      setTerminalStatus('error', t('terminal.status.connectionLost'), terminalMaxReconnectAttempts);
+      return;
+    }
+
+    reconnectAttemptRef.current = nextAttempt;
+    const delayMs = Math.min(
+      terminalReconnectBaseDelayMs * 2 ** (nextAttempt - 1),
+      terminalReconnectMaxDelayMs
+    );
+    setTerminalStatus(
+      'reconnecting',
+      t('terminal.status.reconnecting', { attempt: nextAttempt, max: terminalMaxReconnectAttempts }),
+      nextAttempt
+    );
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void connect(false, true);
+    }, delayMs);
+  }
+
+  async function connect(resetTerm = true, autoReconnect = false) {
+    const term = termRef.current;
+    if (!term || !sandboxID) return;
+
+    clearReconnectTimer();
+    closeSocket();
+    const generation = socketGenerationRef.current + 1;
+    socketGenerationRef.current = generation;
+    setTerminalStatus(
+      autoReconnect ? 'reconnecting' : 'connecting',
+      autoReconnect
+        ? t('terminal.status.reconnecting', {
+            attempt: Math.max(reconnectAttemptRef.current, 1),
+            max: terminalMaxReconnectAttempts,
+          })
+        : t('terminal.status.connecting'),
+      reconnectAttemptRef.current
+    );
+    if (resetTerm) {
+      term.reset();
+    }
+
+    try {
+      const terminalSession = await sandboxApi.createTerminalSession(
+        sandboxID,
+        session.containerID ? { containerID: session.containerID } : {}
+      );
+      if (socketGenerationRef.current !== generation) return;
+      const socket = new WebSocket(toWebSocketURL(terminalSession.websocketURL));
+      socket.binaryType = 'arraybuffer';
+      socketRef.current = socket;
+
+      socket.onopen = () => {
+        if (socketGenerationRef.current !== generation) return;
+        clearReconnectTimer();
+        reconnectAttemptRef.current = 0;
+        setTerminalStatus('connected', t('terminal.status.connected'), 0);
+        scheduleResize(0);
+        clearPingTimer();
+        pingTimerRef.current = window.setInterval(() => {
+          if (socketGenerationRef.current === generation && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 30_000);
+        term.focus();
+      };
+
+      socket.onmessage = (event) => {
+        if (socketGenerationRef.current !== generation) return;
+        if (typeof event.data === 'string') {
+          handleControlFrame(event.data, term, setTerminalStatus, setTerminalMessage, t);
+          return;
+        }
+        if (event.data instanceof ArrayBuffer) {
+          term.write(new Uint8Array(event.data));
+        }
+      };
+
+      socket.onerror = () => {
+        if (socketGenerationRef.current !== generation) return;
+        setTerminalMessage(t('terminal.status.connectionLost'));
+      };
+
+      socket.onclose = (event) => {
+        if (socketGenerationRef.current !== generation) return;
+        clearPingTimer();
+        socketRef.current = null;
+        const previousStatus = statusRef.current;
+        if (previousStatus === 'error') return;
+        if (previousStatus === 'closed') {
+          setTerminalStatus('closed', messageRef.current || t('terminal.status.closed'));
+          return;
+        }
+        if (terminalCloseWasAbnormal(event)) {
+          const closeMessage = t('terminal.status.connectionLost');
+          term.writeln(`\r\n${closeMessage}`);
+          scheduleReconnect();
+          return;
+        }
+        setTerminalStatus('closed', t('terminal.status.closed'));
+      };
+    } catch (error) {
+      if (socketGenerationRef.current !== generation) return;
+      const rawMessage = error instanceof Error ? error.message : t('terminal.status.error');
+      if (autoReconnect && !isTerminalSessionLimitMessage(rawMessage)) {
+        scheduleReconnect();
+        return;
+      }
+      const message = terminalDisplayErrorMessage(rawMessage, t);
+      setTerminalStatus('error', message);
+      term.writeln(`\r\n${message}`);
+    }
+  }
+
+  const copySelection = async () => {
+    const selection = termRef.current?.getSelection();
+    if (selection && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(selection);
+      } catch {
+        // Clipboard access can be unavailable or denied.
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!terminalHostElement) return;
+
+    const term = new Terminal({
+      cursorBlink: true,
+      convertEol: true,
+      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace',
+      fontSize,
+      scrollback: 5000,
+      theme: {
+        background: '#09090b',
+        foreground: '#e4e4e7',
+        cursor: '#f4f4f5',
+        selectionBackground: '#3f3f46',
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.loadAddon(new WebLinksAddon());
+    term.open(terminalHostElement);
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const dataDisposable = term.onData((data) => {
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(encoder.encode(data));
+      }
+    });
+    const observer = new ResizeObserver(() => scheduleResize());
+    observer.observe(terminalHostElement);
+    scheduleResize(0);
+    void connect();
+
+    return () => {
+      clearReconnectTimer();
+      closeSocket();
+      cancelScheduledResize();
+      observer.disconnect();
+      dataDisposable.dispose();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+      setTerminalStatus('idle', '', 0);
+    };
+    // The terminal session owns its socket and xterm lifecycle until the tab is closed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terminalHostElement]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontSize = fontSize;
+    if (active) scheduleResize(0);
+  }, [active, fontSize]);
+
+  useEffect(() => {
+    if (active) scheduleResize(80);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, layoutVersion]);
+
+  useEffect(() => {
+    if (session.reconnectToken === reconnectTokenRef.current) return;
+    reconnectTokenRef.current = session.reconnectToken;
+    reconnectAttemptRef.current = 0;
+    clearReconnectTimer();
+    void connect(true, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.reconnectToken]);
+
+  useEffect(() => {
+    if (session.copyToken === copyTokenRef.current) return;
+    copyTokenRef.current = session.copyToken;
+    void copySelection();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.copyToken]);
+
+  return (
+    <div
+      ref={setTerminalHostElement}
+      className={cn('min-h-0 flex-1 p-2 [&_.xterm]:h-full', !active && 'hidden')}
+    />
+  );
+}
+
 function handleControlFrame(
   raw: string,
   term: Terminal,
-  setStatus: (status: TerminalStatus) => void,
+  setStatus: (status: TerminalStatus, message?: string, reconnectAttempt?: number) => void,
   setMessage: (message: string) => void,
-  t: (key: string, options?: Record<string, unknown>) => string,
-  onSessionActiveChange?: (active: boolean) => void
+  t: (key: string, options?: Record<string, unknown>) => string
 ) {
   let frame: TerminalControlFrame;
   try {
@@ -532,27 +844,23 @@ function handleControlFrame(
   } catch {
     const message = t('terminal.status.protocolError');
     console.warn('Ignoring non-JSON terminal control frame', raw);
-    onSessionActiveChange?.(false);
-    setStatus('error');
-    setMessage(message);
+    setStatus('error', message);
     term.writeln(`\r\n${message}`);
     return;
   }
 
   switch (frame.type) {
     case 'status':
-      setMessage(frame.message || '');
+      setMessage(frame.message === 'connected' ? t('terminal.status.connected') : frame.message || '');
       break;
-    case 'error':
-      onSessionActiveChange?.(false);
-      setStatus('error');
-      setMessage(frame.message || t('terminal.status.error'));
-      term.writeln(`\r\n${frame.message || t('terminal.status.error')}`);
+    case 'error': {
+      const message = terminalDisplayErrorMessage(frame.message, t);
+      setStatus('error', message);
+      term.writeln(`\r\n${message}`);
       break;
+    }
     case 'exit':
-      onSessionActiveChange?.(false);
-      setStatus('closed');
-      setMessage(t('terminal.status.exited', { code: frame.exitCode ?? 0 }));
+      setStatus('closed', t('terminal.status.exited', { code: frame.exitCode ?? 0 }), 0);
       break;
   }
 }
@@ -562,6 +870,29 @@ function toWebSocketURL(path: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${protocol}//${window.location.host}${normalized}`;
+}
+
+function terminalCloseWasAbnormal(event: CloseEvent): boolean {
+  if (event.wasClean) return false;
+  return !terminalCleanCloseCodes.has(event.code);
+}
+
+function terminalSessionIsActive(status: TerminalStatus): boolean {
+  return status === 'connecting' || status === 'reconnecting' || status === 'connected';
+}
+
+function terminalDisplayErrorMessage(
+  message: string | undefined,
+  t: (key: string, options?: Record<string, unknown>) => string
+): string {
+  if (isTerminalSessionLimitMessage(message)) {
+    return t('terminal.status.sessionLimit');
+  }
+  return message || t('terminal.status.error');
+}
+
+function isTerminalSessionLimitMessage(message: string | undefined): boolean {
+  return /session limit|too many terminal sessions|max(?:imum)? terminal sessions/i.test(message ?? '');
 }
 
 function defaultTerminalWindowRect(): TerminalWindowRect {

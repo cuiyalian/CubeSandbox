@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TerminalDialog } from './TerminalDialog';
 import { sandboxApi, type SandboxContainer } from '@/api/client';
@@ -86,8 +86,14 @@ vi.mock('react-i18next', () => ({
         'terminal.status.connected': 'Connected',
         'terminal.status.closed': 'Closed',
         'terminal.status.error': 'Error',
+        'terminal.status.connectionLost': 'Terminal connection lost. Reconnect to try again.',
+        'terminal.status.reconnecting': `Connection lost, reconnecting... (${options?.attempt}/${options?.max})`,
+        'terminal.status.sessionLimit': 'Terminal session limit reached. Close another terminal and retry.',
         'terminal.status.protocolError': 'Protocol error',
         'terminal.status.exited': `Exited ${options?.code ?? 0}`,
+        'terminal.tabs.new': 'New terminal session',
+        'terminal.tabs.close': `Close ${options?.label ?? ''}`,
+        'terminal.tabs.label': `${options?.container ?? ''} #${options?.index ?? ''}`,
         'terminal.actions.decreaseFont': 'Decrease font',
         'terminal.actions.increaseFont': 'Increase font',
         'terminal.actions.copy': 'Copy',
@@ -129,7 +135,7 @@ class MockWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
 
   constructor(public url: string) {
     MockWebSocket.instances.push(this);
@@ -139,9 +145,9 @@ class MockWebSocket {
     this.sent.push(data);
   }
 
-  close() {
+  close(init: Partial<CloseEvent> = {}) {
     this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.(closeEvent(init));
   }
 
   open() {
@@ -152,6 +158,16 @@ class MockWebSocket {
   message(data: string | ArrayBuffer) {
     this.onmessage?.(new MessageEvent('message', { data }));
   }
+}
+
+function closeEvent(init: Partial<CloseEvent> = {}): CloseEvent {
+  const event = new Event('close') as CloseEvent;
+  Object.defineProperties(event, {
+    code: { value: init.code ?? 1000 },
+    reason: { value: init.reason ?? '' },
+    wasClean: { value: init.wasClean ?? true },
+  });
+  return event;
 }
 
 const sandboxContainer = (overrides: Partial<SandboxContainer> = {}): SandboxContainer => ({
@@ -196,6 +212,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -294,6 +311,150 @@ describe('TerminalDialog', () => {
     expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
     expect(warn).toHaveBeenCalledWith('Ignoring non-JSON terminal control frame', 'not-json');
     warn.mockRestore();
+  });
+
+  it('shows terminal error control frames visibly', async () => {
+    const onSessionActiveChange = vi.fn();
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        onSessionActiveChange={onSessionActiveChange}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.message(JSON.stringify({ type: 'error', message: 'terminal connection lost; reconnect to try again' }));
+
+    await waitFor(() =>
+      expect(screen.getByText('terminal connection lost; reconnect to try again')).toBeInTheDocument()
+    );
+    expect(terminalMocks.instances[0].writes).toContain(
+      '\r\nterminal connection lost; reconnect to try again'
+    );
+    expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('automatically reconnects when the websocket closes abnormally while connected', async () => {
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await waitFor(() => expect(screen.getByText('Connected')).toBeInTheDocument());
+    vi.useFakeTimers();
+    act(() => {
+      socket.close({ code: 1006, wasClean: false });
+    });
+
+    expect(screen.getByText('Connection lost, reconnecting... (1/5)')).toBeInTheDocument();
+    expect(terminalMocks.instances[0].writes).toContain(
+      '\r\nTerminal connection lost. Reconnect to try again.'
+    );
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    vi.useRealTimers();
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(2));
+    expect(MockWebSocket.instances[1].url).toBe(
+      'ws://localhost/cubeapi/v1/sandboxes/sandbox-1/terminal/ws?ticket=ticket-2'
+    );
+  });
+
+  it('opens multiple terminal tabs and closes only the selected tab', async () => {
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        sandboxID="sandbox-1"
+        containers={[
+          sandboxContainer(),
+          sandboxContainer({ containerID: 'helper-1', name: 'helper', type: 'helper' }),
+        ]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('tab', { name: 'main #1' })).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'helper-1' } });
+    fireEvent.click(screen.getByTitle('New terminal session'));
+
+    await waitFor(() =>
+      expect(sandboxApi.createTerminalSession).toHaveBeenLastCalledWith('sandbox-1', {
+        containerID: 'helper-1',
+      })
+    );
+    expect(screen.getByRole('tab', { name: 'helper #2' })).toHaveAttribute('aria-selected', 'true');
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    MockWebSocket.instances[0].open();
+    MockWebSocket.instances[1].open();
+    terminalMocks.instances[0].emitData('one\r');
+    terminalMocks.instances[1].emitData('two\r');
+
+    expect(new TextDecoder().decode(MockWebSocket.instances[0].sent.at(-1) as Uint8Array)).toBe('one\r');
+    expect(new TextDecoder().decode(MockWebSocket.instances[1].sent.at(-1) as Uint8Array)).toBe('two\r');
+
+    fireEvent.click(screen.getByTitle('Close helper #2'));
+
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'helper #2' })).not.toBeInTheDocument());
+    expect(screen.getByRole('tab', { name: 'main #1' })).toHaveAttribute('aria-selected', 'true');
+    expect(MockWebSocket.instances[1].sent).toContainEqual(JSON.stringify({ type: 'close' }));
+  });
+
+  it('does not recreate a session after closing the last terminal tab', async () => {
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+
+    fireEvent.click(screen.getByTitle('Close main #1'));
+
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'main #1' })).not.toBeInTheDocument());
+    expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(socket.sent).toContainEqual(JSON.stringify({ type: 'close' }));
+  });
+
+  it('keeps normal close distinct from terminal exit', async () => {
+    render(
+      <TerminalDialog
+        open
+        onOpenChange={vi.fn()}
+        sandboxID="sandbox-1"
+        containers={[sandboxContainer()]}
+      />
+    );
+
+    await waitFor(() => expect(sandboxApi.createTerminalSession).toHaveBeenCalledTimes(1));
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await waitFor(() => expect(screen.getByText('Connected')).toBeInTheDocument());
+    socket.close({ code: 1000, wasClean: true });
+
+    await waitFor(() => expect(screen.getByText('Closed')).toBeInTheDocument());
+    expect(screen.queryByText('Terminal connection lost. Reconnect to try again.')).not.toBeInTheDocument();
   });
 
   it('supports dragging and resizing the terminal window', async () => {

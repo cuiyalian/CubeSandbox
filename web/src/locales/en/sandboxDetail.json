@@ -49,8 +49,16 @@
       "connected": "Connected",
       "closed": "Closed",
       "error": "Connection failed",
+      "connectionLost": "Terminal connection lost. Reconnect to try again.",
+      "reconnecting": "Connection lost, reconnecting… ({{attempt}}/{{max}})",
+      "sessionLimit": "Terminal session limit reached. Close another terminal and retry.",
       "protocolError": "Terminal protocol error",
       "exited": "Exited with code {{code}}"
+    },
+    "tabs": {
+      "new": "New terminal session",
+      "close": "Close {{label}}",
+      "label": "{{container}} #{{index}}"
     },
     "closeBeforePause": "Close the terminal before pausing this sandbox."
   },
