@@ -208,6 +208,95 @@ func TestTerminalFrameRefreshesIdleOnlyForInputBytes(t *testing.T) {
 	}
 }
 
+func TestTerminalSessionLimiterRejectsPerSandboxLimitAndReleases(t *testing.T) {
+	limiter := newTerminalSessionLimiter(2, 0)
+
+	release1, err := limiter.acquire("sandbox-1")
+	if err != nil {
+		t.Fatalf("first acquire error = %v", err)
+	}
+	release2, err := limiter.acquire("sandbox-1")
+	if err != nil {
+		t.Fatalf("second acquire error = %v", err)
+	}
+	if _, err := limiter.acquire("sandbox-1"); !errors.Is(err, errTerminalSessionLimit) {
+		t.Fatalf("third acquire error = %v, want %v", err, errTerminalSessionLimit)
+	}
+
+	release1()
+	release1()
+	if release3, err := limiter.acquire("sandbox-1"); err != nil {
+		t.Fatalf("acquire after release error = %v", err)
+	} else {
+		release3()
+	}
+	release2()
+}
+
+func TestTerminalSessionLimiterRejectsGlobalLimit(t *testing.T) {
+	limiter := newTerminalSessionLimiter(0, 2)
+
+	release1, err := limiter.acquire("sandbox-1")
+	if err != nil {
+		t.Fatalf("first acquire error = %v", err)
+	}
+	release2, err := limiter.acquire("sandbox-2")
+	if err != nil {
+		t.Fatalf("second acquire error = %v", err)
+	}
+	if _, err := limiter.acquire("sandbox-3"); !errors.Is(err, errTerminalSessionLimit) {
+		t.Fatalf("global-limited acquire error = %v, want %v", err, errTerminalSessionLimit)
+	}
+
+	release1()
+	if release3, err := limiter.acquire("sandbox-3"); err != nil {
+		t.Fatalf("acquire after global release error = %v", err)
+	} else {
+		release3()
+	}
+	release2()
+}
+
+func TestTerminalSessionLimiterConcurrentAcquireHonorsLimit(t *testing.T) {
+	const limit = 5
+	const workers = 32
+	limiter := newTerminalSessionLimiter(limit, 0)
+	start := make(chan struct{})
+	releases := make(chan func(), workers)
+	var acquired int64
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			release, err := limiter.acquire("sandbox-1")
+			if err != nil {
+				return
+			}
+			atomic.AddInt64(&acquired, 1)
+			releases <- release
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(releases)
+
+	if acquired != limit {
+		t.Fatalf("concurrent acquires = %d, want %d", acquired, limit)
+	}
+	for release := range releases {
+		release()
+	}
+	if release, err := limiter.acquire("sandbox-1"); err != nil {
+		t.Fatalf("acquire after concurrent releases error = %v", err)
+	} else {
+		release()
+	}
+}
+
 func TestTerminalStreamClosedCleanly(t *testing.T) {
 	tests := []struct {
 		name string

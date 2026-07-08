@@ -37,6 +37,59 @@ var terminalIdleTimeout = 15 * time.Minute
 var terminalCloseGraceTimeout = 5 * time.Second
 var terminalKillWaitTimeout = 5 * time.Second
 var terminalDeleteRetryInterval = 100 * time.Millisecond
+var terminalActiveSessions = newTerminalSessionLimiter(terminalMaxSessionsPerSandbox, terminalMaxSessionsGlobal)
+
+const terminalMaxSessionsPerSandbox = 5
+const terminalMaxSessionsGlobal = 100
+const terminalSessionLimitMessage = "terminal session limit reached; close another terminal and retry"
+
+var errTerminalSessionLimit = errors.New("terminal session limit reached")
+
+type terminalSessionLimiter struct {
+	mu            sync.Mutex
+	perSandbox    map[string]int
+	global        int
+	maxPerSandbox int
+	maxGlobal     int
+}
+
+func newTerminalSessionLimiter(maxPerSandbox, maxGlobal int) *terminalSessionLimiter {
+	return &terminalSessionLimiter{
+		perSandbox:    make(map[string]int),
+		maxPerSandbox: maxPerSandbox,
+		maxGlobal:     maxGlobal,
+	}
+}
+
+func (l *terminalSessionLimiter) acquire(sandboxID string) (func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.maxGlobal > 0 && l.global >= l.maxGlobal {
+		return nil, errTerminalSessionLimit
+	}
+	if l.maxPerSandbox > 0 && l.perSandbox[sandboxID] >= l.maxPerSandbox {
+		return nil, errTerminalSessionLimit
+	}
+
+	l.global++
+	l.perSandbox[sandboxID]++
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.global > 0 {
+				l.global--
+			}
+			if l.perSandbox[sandboxID] <= 1 {
+				delete(l.perSandbox, sandboxID)
+				return
+			}
+			l.perSandbox[sandboxID]--
+		})
+	}, nil
+}
 
 type terminalStreamSender interface {
 	Send(*cubeboxv1.TerminalFrame) error
@@ -277,6 +330,16 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		cio.WithFIFODir("/data/cubelet/fifo"),
 	)
 
+	releaseTerminalSession, limitErr := terminalActiveSessions.acquire(sandboxID)
+	if limitErr != nil {
+		rspCode = errorcodev1.ErrorCode_ConcurrentLimited
+		closeStdin(limitErr)
+		log.G(ctx).Warnf("terminal session limit reached for sandbox %s", sandboxID)
+		_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, terminalSessionLimitMessage))
+		return nil
+	}
+	defer releaseTerminalSession()
+
 	execID := fmt.Sprintf("cubelet-terminal-%s", uuid.NewString())
 	process, err := task.Exec(ctx, execID, pspec, ioCreator)
 	if err != nil {
@@ -488,33 +551,12 @@ func (s *service) Terminal(stream cubeboxv1.CubeboxMgr_TerminalServer) (err erro
 		case <-done:
 			return nil
 		case <-closeRequested:
-			graceTimer := time.NewTimer(terminalCloseGraceTimeout)
 			select {
 			case <-done:
-				if !graceTimer.Stop() {
-					<-graceTimer.C
-				}
 				return nil
-			case terminalErr := <-errCh:
-				if !graceTimer.Stop() {
-					<-graceTimer.C
-				}
-				if terminalErr != nil {
-					rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
-					log.G(ctx).Warnf("terminal session failed: %v", terminalErr)
-					_ = terminalSend(stream, sendMu, terminalErrorFrame(requestID, sessionID, sandboxID, containerID, "terminal session failed"))
-				}
-				return nil
-			case <-ctx.Done():
-				if !graceTimer.Stop() {
-					<-graceTimer.C
-				}
-				rspCode = errorcodev1.ErrorCode_ExecCommandInSandboxFailed
-				return nil
-			case <-graceTimer.C:
-				log.G(ctx).Warnf("terminal close grace timeout reached")
+			default:
 				if killErr := killProcess(); killErr != nil {
-					log.G(ctx).Warnf("terminal kill after close timeout failed: %v", killErr)
+					log.G(ctx).Warnf("terminal kill after close request failed: %v", killErr)
 				} else if !terminalWaitDone(done, terminalKillWaitTimeout) {
 					log.G(ctx).Warnf("terminal exec did not exit after kill")
 				}
