@@ -7,7 +7,9 @@ package cube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,6 +35,8 @@ const (
 	terminalWebsocketReadTimeout  = 90 * time.Second
 	terminalWebsocketWriteTimeout = 30 * time.Second
 	terminalCleanupWaitTimeout    = 12 * time.Second
+	terminalOperatorHeader        = "X-Cube-Terminal-Operator"
+	terminalConnectionLostMessage = "terminal connection lost; reconnect to try again"
 )
 
 var terminalUpgrader = websocket.Upgrader{
@@ -96,6 +100,7 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		"SessionId":    sessionID,
 		"InstanceType": instanceType,
 	}))
+	operator := terminalAuditOperator(ctx, r.Header.Get(terminalOperatorHeader))
 
 	if sandboxID == "" {
 		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
@@ -147,10 +152,10 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 		return
 	}
 
-	logTerminalAudit(ctx, "terminal.opened", requestID, sessionID, sandboxID, containerID, r.RemoteAddr, "")
+	logTerminalAudit(ctx, "terminal.opened", requestID, sessionID, sandboxID, containerID, operator, r.RemoteAddr, "")
 	closeReason := "normal"
 	defer func() {
-		logTerminalAudit(ctx, "terminal.closed", requestID, sessionID, sandboxID, containerID, r.RemoteAddr, closeReason)
+		logTerminalAudit(ctx, "terminal.closed", requestID, sessionID, sandboxID, containerID, operator, r.RemoteAddr, closeReason)
 	}()
 
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
@@ -165,7 +170,7 @@ func handleTerminalAction(w http.ResponseWriter, r *http.Request, rt *CubeLog.Re
 	}()
 	go func() {
 		defer bridgeWG.Done()
-		bridgeTerminalToWebsocket(conn, writeMu, terminalStream, sessionID, errCh, done)
+		bridgeTerminalToWebsocket(streamCtx, terminalWebsocketConnWriter{conn: conn, writeMu: writeMu}, terminalStream, sessionID, errCh, done)
 	}()
 	go func() {
 		defer bridgeWG.Done()
@@ -344,33 +349,61 @@ func bridgeWebsocketToTerminal(ctx context.Context, conn *websocket.Conn, stream
 	}
 }
 
-func bridgeTerminalToWebsocket(conn *websocket.Conn, writeMu *sync.Mutex, stream *cubelet.TerminalStream, sessionID string, errCh chan<- error, done chan<- struct{}) {
+type terminalWebsocketWriter interface {
+	writeControl(terminalWSControlFrame) error
+	writeMessage(messageType int, data []byte) error
+}
+
+type terminalWebsocketConnWriter struct {
+	conn    *websocket.Conn
+	writeMu *sync.Mutex
+}
+
+func (w terminalWebsocketConnWriter) writeControl(frame terminalWSControlFrame) error {
+	return writeTerminalControl(w.conn, w.writeMu, frame)
+}
+
+func (w terminalWebsocketConnWriter) writeMessage(messageType int, data []byte) error {
+	return writeTerminalMessage(w.conn, w.writeMu, messageType, data)
+}
+
+func bridgeTerminalToWebsocket(ctx context.Context, writer terminalWebsocketWriter, stream *cubelet.TerminalStream, sessionID string, errCh chan<- error, done chan<- struct{}) {
 	defer close(done)
 	for {
 		frame, err := stream.Recv()
 		if err != nil {
+			if !terminalStreamRecvClean(ctx, err) {
+				_ = writer.writeControl(terminalWSControlFrame{Type: "error", Message: terminalConnectionLostMessage, SessionID: sessionID})
+			}
 			errCh <- err
 			return
 		}
 		switch frame.GetType() {
 		case cubebox.TerminalFrame_OUTPUT:
-			err = writeTerminalMessage(conn, writeMu, websocket.BinaryMessage, frame.GetData())
+			err = writer.writeMessage(websocket.BinaryMessage, frame.GetData())
 		case cubebox.TerminalFrame_STATUS:
-			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "status", Message: frame.GetMessage(), SessionID: sessionID})
+			err = writer.writeControl(terminalWSControlFrame{Type: "status", Message: frame.GetMessage(), SessionID: sessionID})
 		case cubebox.TerminalFrame_ERROR:
-			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "error", Message: frame.GetMessage(), SessionID: sessionID})
+			err = writer.writeControl(terminalWSControlFrame{Type: "error", Message: frame.GetMessage(), SessionID: sessionID})
 		case cubebox.TerminalFrame_EXIT:
-			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "exit", ExitCode: frame.GetExitCode(), SessionID: sessionID})
-			_ = writeTerminalMessage(conn, writeMu, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "terminal exited"))
+			err = writer.writeControl(terminalWSControlFrame{Type: "exit", ExitCode: frame.GetExitCode(), SessionID: sessionID})
+			_ = writer.writeMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "terminal exited"))
 			return
 		case cubebox.TerminalFrame_PONG:
-			err = writeTerminalControl(conn, writeMu, terminalWSControlFrame{Type: "pong", SessionID: sessionID})
+			err = writer.writeControl(terminalWSControlFrame{Type: "pong", SessionID: sessionID})
 		}
 		if err != nil {
 			errCh <- err
 			return
 		}
 	}
+}
+
+func terminalStreamRecvClean(ctx context.Context, err error) bool {
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	return ctx.Err() != nil
 }
 
 func drainTerminalBridgeErrors(ctx context.Context, errCh <-chan error) {
@@ -413,14 +446,39 @@ func parseTerminalUint32(raw string, fallback uint32) uint32 {
 	return uint32(v)
 }
 
-func logTerminalAudit(ctx context.Context, event, requestID, sessionID, sandboxID, containerID, remoteAddr, reason string) {
+func terminalAuditOperator(ctx context.Context, headerValue string) string {
+	if operator := sanitizeTerminalAuditOperator(headerValue); operator != "" {
+		return operator
+	}
+	return sanitizeTerminalAuditOperator(constants.GetUA(ctx))
+}
+
+func sanitizeTerminalAuditOperator(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 128 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func logTerminalAudit(ctx context.Context, event, requestID, sessionID, sandboxID, containerID, operator, remoteAddr, reason string) {
 	log.G(ctx).WithFields(map[string]any{
 		"event":        event,
 		"RequestId":    requestID,
 		"SessionId":    sessionID,
 		"SandboxID":    sandboxID,
 		"ContainerID":  containerID,
-		"Operator":     constants.GetUA(ctx),
+		"Operator":     operator,
 		"RemoteAddr":   remoteAddr,
 		"CloseReason":  reason,
 		"audit_schema": "terminal.access.v1",

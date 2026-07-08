@@ -6,13 +6,59 @@ package cube
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/api/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"google.golang.org/grpc/metadata"
 )
+
+type fakeTerminalClient struct {
+	recvErr error
+}
+
+func (f *fakeTerminalClient) Send(*cubebox.TerminalFrame) error { return nil }
+
+func (f *fakeTerminalClient) Recv() (*cubebox.TerminalFrame, error) { return nil, f.recvErr }
+
+func (f *fakeTerminalClient) Header() (metadata.MD, error) { return nil, nil }
+
+func (f *fakeTerminalClient) Trailer() metadata.MD { return nil }
+
+func (f *fakeTerminalClient) CloseSend() error { return nil }
+
+func (f *fakeTerminalClient) Context() context.Context { return context.Background() }
+
+func (f *fakeTerminalClient) SendMsg(any) error { return nil }
+
+func (f *fakeTerminalClient) RecvMsg(any) error { return nil }
+
+type fakeTerminalWriter struct {
+	controls []terminalWSControlFrame
+	messages []fakeTerminalMessage
+}
+
+type fakeTerminalMessage struct {
+	messageType int
+	data        []byte
+}
+
+func (w *fakeTerminalWriter) writeControl(frame terminalWSControlFrame) error {
+	w.controls = append(w.controls, frame)
+	return nil
+}
+
+func (w *fakeTerminalWriter) writeMessage(messageType int, data []byte) error {
+	w.messages = append(w.messages, fakeTerminalMessage{messageType: messageType, data: data})
+	return nil
+}
 
 func TestTerminalOriginAllowed(t *testing.T) {
 	tests := []struct {
@@ -135,5 +181,63 @@ func TestWaitTerminalBridgeGoroutinesReturnsAfterWaitGroup(t *testing.T) {
 	waitTerminalBridgeGoroutines(context.Background(), &wg, time.Second)
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("waitTerminalBridgeGoroutines() took %s", elapsed)
+	}
+}
+
+func TestTerminalAuditOperatorPrefersHeaderAndFallsBackToUA(t *testing.T) {
+	ctx := constants.WithUA(context.Background(), "ua-operator")
+
+	if got := terminalAuditOperator(ctx, " header-operator "); got != "header-operator" {
+		t.Fatalf("terminalAuditOperator(header) = %q, want header-operator", got)
+	}
+	if got := terminalAuditOperator(ctx, "\r\n"); got != "ua-operator" {
+		t.Fatalf("terminalAuditOperator(fallback) = %q, want ua-operator", got)
+	}
+	if got := terminalAuditOperator(context.Background(), ""); got != "" {
+		t.Fatalf("terminalAuditOperator(empty) = %q, want empty", got)
+	}
+}
+
+func TestSanitizeTerminalAuditOperatorRemovesControlsAndTruncates(t *testing.T) {
+	long := strings.Repeat("a", 140)
+	got := sanitizeTerminalAuditOperator(" alice\n" + long)
+
+	if strings.ContainsAny(got, "\r\n\t") {
+		t.Fatalf("sanitizeTerminalAuditOperator() kept control characters: %q", got)
+	}
+	if len(got) > 128 {
+		t.Fatalf("sanitizeTerminalAuditOperator() length = %d, want <= 128", len(got))
+	}
+}
+
+func TestBridgeTerminalToWebsocketSendsErrorOnNonCleanRecvFailure(t *testing.T) {
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	recvErr := errors.New("cubelet stream reset")
+	writer := &fakeTerminalWriter{}
+	stream := &cubelet.TerminalStream{CubeboxMgr_TerminalClient: &fakeTerminalClient{recvErr: recvErr}}
+
+	go bridgeTerminalToWebsocket(context.Background(), writer, stream, "session-1", errCh, done)
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, recvErr) {
+			t.Fatalf("bridge error = %v, want %v", err, recvErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for bridge error")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for bridge done")
+	}
+
+	if len(writer.controls) != 1 {
+		t.Fatalf("written controls = %#v, want one error control", writer.controls)
+	}
+	frame := writer.controls[0]
+	if frame.Type != "error" || frame.Message != terminalConnectionLostMessage || frame.SessionID != "session-1" {
+		t.Fatalf("control frame = %#v, want terminal connection lost error", frame)
 	}
 }
