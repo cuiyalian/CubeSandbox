@@ -76,6 +76,7 @@ On a running sandbox detail page, click **Open Terminal** to start an interactiv
 - Resize events are forwarded to the PTY, so tools such as `top`, `vim`, and `stty size` see the browser terminal dimensions.
 - Reconnect creates a new shell session. It does not restore the previous PTY process or command state.
 - Idle sessions close after 15 minutes without terminal input/output. The browser sends keepalive pings every 30 seconds while connected.
+- Known limitation: open terminal sessions keep an exec process active, so pause, snapshot, rollback, and auto-pause cannot complete until the terminal tabs are closed. Close terminal tabs when you are done to restore pause and snapshot behavior.
 - Known limitation: in some minimal guest images, the `tty` command may print `not a tty` because the PTY slave path cannot be resolved back through the container's `/dev/pts` mount. The session is still attached to a real PTY; use `test -t 0`, `stty size`, or a full-screen program such as `top` to verify TTY behavior.
 
 Security boundaries are unchanged: the terminal runs with the selected container's existing user, environment, cwd, filesystem, and network policy. It does not bypass sandbox egress restrictions or expose host access. The control plane audits terminal access metadata (`terminal.opened` and `terminal.closed`: operator, sandbox ID, container ID, session ID, remote address, time, close reason) but does not record command contents.
