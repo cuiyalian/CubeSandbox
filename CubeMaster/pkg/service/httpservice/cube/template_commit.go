@@ -61,6 +61,11 @@ func handleSandboxCommitAction(w http.ResponseWriter, r *http.Request, rt *CubeL
 			}},
 		}
 	}
+	if resolved, ret := sandbox.NormalizeSandboxIDParam(r.Context(), req.SandboxID); ret != nil {
+		return &commitTemplateResponse{Res: &types.Res{Ret: ret}}
+	} else {
+		req.SandboxID = resolved
+	}
 	// Auto-generate the template ID before any later response can reference it.
 	// Users are not allowed to set custom template IDs because the snapshot
 	// system depends on the tpl- / snap- prefix convention.
