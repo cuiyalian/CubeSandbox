@@ -151,6 +151,7 @@ impl Logger for HttpLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::LogLevel;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
