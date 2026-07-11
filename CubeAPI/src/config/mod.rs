@@ -4,6 +4,17 @@
 
 use serde::Deserialize;
 
+/// One outbound Webhook subscription. Configure subscriptions as a JSON array
+/// in `CUBE_API_WEBHOOK_ENDPOINTS`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct WebhookEndpointConfig {
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
     /// Bind address, e.g. "0.0.0.0:3000". Env var: CUBE_API_BIND (default "0.0.0.0:3000")
@@ -71,6 +82,22 @@ pub struct ServerConfig {
     /// Example: mysql://cube:cube_pass@127.0.0.1:3306/cube_mvp
     #[serde(default = "default_database_url")]
     pub database_url: Option<String>,
+
+    /// Outbound Webhook subscriptions. An empty event list subscribes to every event.
+    #[serde(default = "default_webhook_endpoints")]
+    pub webhook_endpoints: Vec<WebhookEndpointConfig>,
+
+    /// Maximum delivery attempts after the initial request.
+    #[serde(default = "default_webhook_max_retries")]
+    pub webhook_max_retries: usize,
+
+    /// Per-attempt HTTP request timeout in milliseconds.
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub webhook_timeout_ms: u64,
+
+    /// Initial exponential-backoff delay in milliseconds.
+    #[serde(default = "default_webhook_retry_base_ms")]
+    pub webhook_retry_base_ms: u64,
 }
 
 fn default_bind() -> String {
@@ -108,6 +135,37 @@ fn default_database_url() -> Option<String> {
     std::env::var("DATABASE_URL")
         .ok()
         .or_else(default_cube_sandbox_mysql_url)
+}
+fn default_webhook_endpoints() -> Vec<WebhookEndpointConfig> {
+    let raw = match std::env::var("CUBE_API_WEBHOOK_ENDPOINTS") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return Vec::new(),
+    };
+    match serde_json::from_str(&raw) {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            tracing::warn!(error = %error, "ignoring invalid CUBE_API_WEBHOOK_ENDPOINTS JSON");
+            Vec::new()
+        }
+    }
+}
+fn default_webhook_max_retries() -> usize {
+    std::env::var("CUBE_API_WEBHOOK_MAX_RETRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3)
+}
+fn default_webhook_timeout_ms() -> u64 {
+    std::env::var("CUBE_API_WEBHOOK_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5_000)
+}
+fn default_webhook_retry_base_ms() -> u64 {
+    std::env::var("CUBE_API_WEBHOOK_RETRY_BASE_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(250)
 }
 
 fn default_cube_sandbox_mysql_url() -> Option<String> {
@@ -148,6 +206,10 @@ impl Default for ServerConfig {
             log_prefix: default_log_prefix(),
             auth_callback_url: None,
             database_url: default_database_url(),
+            webhook_endpoints: default_webhook_endpoints(),
+            webhook_max_retries: default_webhook_max_retries(),
+            webhook_timeout_ms: default_webhook_timeout_ms(),
+            webhook_retry_base_ms: default_webhook_retry_base_ms(),
         }
     }
 }

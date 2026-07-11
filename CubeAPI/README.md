@@ -68,6 +68,36 @@ cargo build --release
 |----------|---------|-------------|
 | `CUBE_API_BIND` | `0.0.0.0:3000` | Listen address |
 | `LOG_LEVEL` | `info` | Log level |
+| `CUBE_API_WEBHOOK_ENDPOINTS` | unset | JSON array of outbound Webhook subscriptions |
+| `CUBE_API_WEBHOOK_MAX_RETRIES` | `3` | Retry count after the initial Webhook request |
+| `CUBE_API_WEBHOOK_TIMEOUT_MS` | `5000` | Per-attempt Webhook HTTP timeout |
+| `CUBE_API_WEBHOOK_RETRY_BASE_MS` | `250` | Initial exponential-backoff delay |
+
+### Webhook event notifications
+
+CubeAPI can deliver lifecycle events asynchronously to one or more HTTP endpoints. Set `CUBE_API_WEBHOOK_ENDPOINTS` to a JSON array before starting CubeAPI:
+
+```bash
+export CUBE_API_WEBHOOK_ENDPOINTS='[
+  {
+    "url": "http://127.0.0.1:9010/webhooks/cube",
+    "events": ["sandbox.created", "sandbox.deleted", "sandbox.paused", "sandbox.resumed"],
+    "secret": "replace-with-a-random-shared-secret"
+  }
+]'
+```
+
+Each successful lifecycle operation adds an event to a bounded background queue, so an unreachable receiver never delays the sandbox API response. A receiver returning 5xx, 408, or 429 is retried with exponential backoff; other 4xx responses are logged but not retried. A full queue drops the event and emits a warning rather than blocking the API.
+
+The HTTP request body is the structured event JSON. It always includes `event`, `timestamp`, `level`, and event fields such as `sandbox_id`; `sandbox.created` also includes `template_id`. The following headers are supplied:
+
+| Header | Description |
+|---|---|
+| `X-Cube-Event` | Event name |
+| `X-Cube-Timestamp` | RFC 3339 event time |
+| `X-Cube-Signature-256` | `sha256=<hex HMAC>` over the exact request body; omitted when `secret` is unset |
+
+See [`../examples/webhook-receiver/`](../examples/webhook-receiver/) for a dependency-free receiver and signature verification example.
 
 CubeAPI also exposes dashboard-oriented routes under `/cubeapi/v1`. The one-click WebUI is served by a separate nginx container on port `12088`; that nginx instance serves the packaged static dashboard and proxies same-origin `/cubeapi` requests back to the host CubeAPI through Docker `host-gateway`.
 
@@ -132,4 +162,3 @@ python pause.py
 python create_with_mount.py
 python browser.py
 python test.py
-

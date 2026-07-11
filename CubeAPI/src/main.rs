@@ -199,7 +199,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()> {
-    use logging::{arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, LogLevel};
+    use logging::{arc, file::FileLogger, filtered::FilteredLogger, http::{HttpLogger, HttpLoggerConfig}, multi::MultiLogger, LogLevel};
 
     // ── Logger ────────────────────────────────────────────────────────────
     let min_level = if debug {
@@ -211,14 +211,18 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
 
     // FilteredLogger gates by level → MultiLogger fans out to file (+ future backends)
-    let logger: logging::ArcLogger = arc(FilteredLogger::new(
-        arc(
-            MultiLogger::new().add(arc(file_logger)), // Uncomment to add more backends:
-                                                      // .add(arc(logging::http::HttpLogger::new(Default::default())))
-                                                      // .add(arc(logging::otlp::OtlpLogger::new()))
-        ),
-        min_level,
-    ));
+    let mut multi = MultiLogger::new().add(arc(file_logger));
+    if !cfg.webhook_endpoints.is_empty() {
+        let webhook = HttpLogger::new(HttpLoggerConfig {
+            endpoints: cfg.webhook_endpoints.clone(),
+            max_retries: cfg.webhook_max_retries,
+            timeout: std::time::Duration::from_millis(cfg.webhook_timeout_ms),
+            retry_base: std::time::Duration::from_millis(cfg.webhook_retry_base_ms),
+            ..Default::default()
+        });
+        multi = multi.add(arc(webhook));
+    }
+    let logger: logging::ArcLogger = arc(FilteredLogger::new(arc(multi), min_level));
 
     tracing::info!(
         log_dir = %cfg.log_dir,
