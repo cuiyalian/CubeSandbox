@@ -257,10 +257,13 @@ async fn run_worker(config: HttpLoggerConfig, mut rx: mpsc::Receiver<Msg>) {
                     if !endpoint.events.contains(&event_name) {
                         continue;
                     }
-                    let Ok(permit) = sem.clone().try_acquire_owned() else {
-                        warn!(endpoint = %endpoint.name, event = %event_name, "HttpLogger: delivery concurrency exhausted, dropping event");
-                        continue;
-                    };
+                    // Waiting here stops this worker from consuming more messages, so the
+                    // bounded channel retains pending events until queue_size is reached.
+                    let permit = sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("webhook delivery semaphore is never closed");
                     let client = client.clone();
                     let body = body.clone();
                     let initial_backoff = config.default_initial_backoff;
@@ -565,6 +568,78 @@ mod tests {
         )
         .await
         .expect("log should not block on webhook delivery");
+    }
+
+    #[tokio::test]
+    async fn queues_delivery_while_concurrency_is_exhausted() {
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/webhook",
+            post({
+                let first_started = first_started.clone();
+                let release_first = release_first.clone();
+                let requests = requests.clone();
+                move || {
+                    let first_started = first_started.clone();
+                    let release_first = release_first.clone();
+                    let requests = requests.clone();
+                    async move {
+                        let request_number = requests.fetch_add(1, Ordering::SeqCst);
+                        if request_number == 0 {
+                            first_started.notify_one();
+                            release_first.notified().await;
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let logger = HttpLogger::new(HttpLoggerConfig {
+            enabled: true,
+            queue_size: 2,
+            delivery_concurrency: 1,
+            default_initial_backoff: Duration::from_millis(1),
+            default_max_backoff: Duration::from_millis(1),
+            endpoints: vec![WebhookEndpoint {
+                name: "blocked".to_string(),
+                url: Url::parse(&format!("http://{addr}/webhook")).unwrap(),
+                events: HashSet::from(["sandbox.created".to_string()]),
+                secret: None,
+                timeout: Duration::from_secs(5),
+                max_retries: 0,
+            }],
+        });
+
+        logger
+            .log(LogEvent::new(LogLevel::Info, "sandbox.created").field("sandbox_id", "one"))
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), first_started.notified())
+            .await
+            .expect("first delivery should start");
+
+        logger
+            .log(LogEvent::new(LogLevel::Info, "sandbox.created").field("sandbox_id", "two"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        release_first.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while requests.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("queued delivery should run after the first request completes");
+        logger.flush().await;
     }
 
     #[test]

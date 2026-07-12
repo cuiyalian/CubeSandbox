@@ -17,6 +17,7 @@ use crate::{
         SandboxUpdateRequest,
     },
     error::{AppError, AppResult},
+    logging::{ArcLogger, LogEvent, LogLevel},
     models::{
         EgressRule, LogLevel as ModelLogLevel, NewSandbox, Sandbox, SandboxDetail, SandboxLog,
         SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxNetworkConfig, SandboxState,
@@ -34,6 +35,7 @@ pub struct SandboxService {
     cubemaster: CubeMasterClient,
     instance_type: String,
     sandbox_domain: String,
+    logger: ArcLogger,
 }
 
 impl SandboxService {
@@ -41,11 +43,13 @@ impl SandboxService {
         cubemaster: CubeMasterClient,
         instance_type: String,
         sandbox_domain: String,
+        logger: ArcLogger,
     ) -> Self {
         Self {
             cubemaster,
             instance_type,
             sandbox_domain,
+            logger,
         }
     }
 
@@ -179,6 +183,8 @@ impl SandboxService {
         resp.ret.into_result().map_err(internal_error)?;
 
         let envd_version = envd_version_from_annotations(&resp.ext_info);
+        self.log_lifecycle("sandbox.created", &resp.sandbox_id, Some(&template_id))
+            .await;
         Ok(self.sandbox_response(
             template_id,
             resp.sandbox_id,
@@ -208,6 +214,8 @@ impl SandboxService {
             .into_result()
             .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
 
+        self.log_lifecycle("sandbox.deleted", sandbox_id, None)
+            .await;
         Ok(())
     }
 
@@ -223,7 +231,10 @@ impl SandboxService {
             resp.ret.ret_msg,
             sandbox_id,
             "cannot be paused",
-        )
+        )?;
+
+        self.log_lifecycle("sandbox.paused", sandbox_id, None).await;
+        Ok(())
     }
 
     pub async fn resume_sandbox(&self, sandbox_id: &str, timeout: i32) -> AppResult<Sandbox> {
@@ -246,6 +257,8 @@ impl SandboxService {
         // which does not surface the traffic_access_token. The token only
         // matters at create time (so the caller can persist it); afterward
         // CubeProxy reads it directly from Redis. None here is correct.
+        self.log_lifecycle("sandbox.resumed", sandbox_id, Some(&d.template_id))
+            .await;
         Ok(self.sandbox_response(
             d.template_id,
             sandbox_id.to_string(),
@@ -258,7 +271,8 @@ impl SandboxService {
     pub async fn connect_sandbox(&self, sandbox_id: &str, timeout: i32) -> AppResult<Sandbox> {
         let mut d = self.fetch_sandbox_detail(sandbox_id).await?;
 
-        if d.status == SandboxStatus::Paused {
+        let resumed = d.status == SandboxStatus::Paused;
+        if resumed {
             let resp = self
                 .cubemaster
                 .update_sandbox(&self.build_update_request(sandbox_id, "resume", Some(timeout)))
@@ -276,6 +290,10 @@ impl SandboxService {
         }
 
         let envd_version = envd_version_from_annotations(&d.annotations);
+        if resumed {
+            self.log_lifecycle("sandbox.resumed", sandbox_id, Some(&d.template_id))
+                .await;
+        }
         Ok(self.sandbox_response(
             d.template_id,
             sandbox_id.to_string(),
@@ -404,6 +422,19 @@ impl SandboxService {
             .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
 
         Ok(())
+    }
+
+    async fn log_lifecycle(
+        &self,
+        event: &'static str,
+        sandbox_id: &str,
+        template_id: Option<&str>,
+    ) {
+        let mut event = LogEvent::new(LogLevel::Info, event).field("sandbox_id", sandbox_id);
+        if let Some(template_id) = template_id.filter(|value| !value.trim().is_empty()) {
+            event = event.field("template_id", template_id);
+        }
+        self.logger.log(event).await;
     }
 
     async fn fetch_sandbox_detail(
@@ -779,14 +810,43 @@ fn map_egress_rule(rule: &EgressRule) -> CubeEgressRule {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::{Arc, Mutex},
+    };
 
-    use super::{build_cube_network_config, filter_by_metadata, from_cubemaster_info};
-    use crate::cubemaster::{CreateSandboxRequest, ListSandboxResponse, SandboxInfo};
+    use super::{
+        build_cube_network_config, filter_by_metadata, from_cubemaster_info, SandboxService,
+    };
     use crate::models::{
         EgressRule, EgressRuleAction, EgressRuleInject, EgressRuleMatch, SandboxNetworkConfig,
         SandboxState,
     };
+    use crate::{
+        cubemaster::{CreateSandboxRequest, CubeMasterClient, ListSandboxResponse, SandboxInfo},
+        logging::{arc, LogEvent, Logger},
+    };
+    use async_trait::async_trait;
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+
+    #[derive(Clone, Default)]
+    struct CapturingLogger {
+        events: Arc<Mutex<Vec<LogEvent>>>,
+    }
+
+    #[async_trait]
+    impl Logger for CapturingLogger {
+        async fn log(&self, event: LogEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+    }
 
     #[test]
     fn metadata_filter_matches_all_pairs() {
@@ -1125,5 +1185,114 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(translate(&empty), (false, false));
+    }
+
+    #[tokio::test]
+    async fn service_emits_lifecycle_events_for_all_mutations() {
+        // The four detail responses cover resume, connect-from-paused (before
+        // and after), then connect-to-an-already-running sandbox respectively.
+        let statuses = Arc::new(Mutex::new(VecDeque::from([1, 5, 1, 1])));
+        let app = Router::new()
+            .route(
+                "/cube/sandbox",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "requestID": "request-1",
+                        "sandbox_id": "sandbox-1",
+                        "ret": {"ret_code": 0, "ret_msg": "ok"}
+                    }))
+                })
+                .delete(|| async {
+                    Json(serde_json::json!({
+                        "requestID": "request-1",
+                        "sandbox_id": "sandbox-1",
+                        "ret": {"ret_code": 0, "ret_msg": "ok"}
+                    }))
+                }),
+            )
+            .route(
+                "/cube/sandbox/update",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "ret": {"ret_code": 0, "ret_msg": "ok"}
+                    }))
+                }),
+            )
+            .route(
+                "/cube/sandbox/info",
+                get({
+                    let statuses = statuses.clone();
+                    move || {
+                        let statuses = statuses.clone();
+                        async move {
+                            let status = statuses
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .expect("unexpected sandbox detail request");
+                            Json(serde_json::json!({
+                                "RequestID": "request-1",
+                                "ret": {"ret_code": 0, "ret_msg": "ok"},
+                                "data": [{
+                                    "sandbox_id": "sandbox-1",
+                                    "host_id": "host-1",
+                                    "status": status,
+                                    "template_id": "template-1",
+                                    "annotations": {},
+                                    "labels": {},
+                                    "containers": []
+                                }]
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let logger = CapturingLogger::default();
+        let service = SandboxService::new(
+            CubeMasterClient::new(
+                format!("http://{addr}"),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            ),
+            "cubebox".to_string(),
+            "cube.local".to_string(),
+            arc(logger.clone()),
+        );
+        let create: crate::models::NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "template-1"
+        }))
+        .unwrap();
+
+        service.create_sandbox(create).await.unwrap();
+        service.pause_sandbox("sandbox-1").await.unwrap();
+        service.resume_sandbox("sandbox-1", 60).await.unwrap();
+        service.connect_sandbox("sandbox-1", 60).await.unwrap();
+        service.connect_sandbox("sandbox-1", 60).await.unwrap();
+        service.kill_sandbox("sandbox-1").await.unwrap();
+
+        let events = logger.events.lock().unwrap();
+        let names: Vec<_> = events.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "sandbox.created",
+                "sandbox.paused",
+                "sandbox.resumed",
+                "sandbox.resumed",
+                "sandbox.deleted",
+            ]
+        );
+        assert_eq!(
+            events[0].fields["template_id"],
+            serde_json::Value::String("template-1".to_string())
+        );
+        assert!(events.iter().all(|event| {
+            event.fields["sandbox_id"] == serde_json::Value::String("sandbox-1".to_string())
+        }));
     }
 }
