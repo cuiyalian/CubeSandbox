@@ -48,23 +48,41 @@ curl -fsS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:3001/sandboxe
 curl -fsS -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:3001/sandboxes/${sandbox_id}" | grep -qx '204'
 
 for _ in $(seq 1 30); do
-  if python3 - "${TEST_DIR}/receiver.log" "${sandbox_id}" <<'PY'
+  if python3 - "${TEST_DIR}/receiver.log" "${sandbox_id}" "${TEMPLATE_ID}" <<'PY'
+from datetime import datetime
 import json
 import sys
 
-path, sandbox_id = sys.argv[1:]
+path, sandbox_id, template_id = sys.argv[1:]
 expected = {"sandbox.created", "sandbox.paused", "sandbox.resumed", "sandbox.deleted"}
-seen = set()
+received = {}
 for line in open(path, encoding="utf-8"):
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
         continue
     if event.get("sandbox_id") == sandbox_id:
-        seen.add(event.get("event"))
-missing = expected - seen
+        received[event.get("event")] = event
+missing = expected - received.keys()
 if missing:
     raise SystemExit("missing events: " + ", ".join(sorted(missing)))
+for name in expected:
+    event = received[name]
+    if event.get("level") != "info":
+        raise SystemExit(f"{name}: expected level=info, got {event.get('level')!r}")
+    timestamp = event.get("timestamp")
+    if not isinstance(timestamp, str):
+        raise SystemExit(f"{name}: missing timestamp")
+    try:
+        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise SystemExit(f"{name}: invalid timestamp {timestamp!r}: {error}")
+created = received["sandbox.created"]
+if created.get("template_id") != template_id:
+    raise SystemExit(
+        f"sandbox.created: expected template_id={template_id!r}, "
+        f"got {created.get('template_id')!r}"
+    )
 PY
   then
     echo "Webhook lifecycle verification passed for ${sandbox_id}"

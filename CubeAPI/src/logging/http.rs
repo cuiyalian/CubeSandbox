@@ -75,7 +75,11 @@ async fn deliver_event(client: &reqwest::Client, config: &HttpLoggerConfig, even
             return;
         }
     };
-    for endpoint in config.endpoints.iter().filter(|endpoint| subscribes(endpoint, &event.event)) {
+    for endpoint in config
+        .endpoints
+        .iter()
+        .filter(|endpoint| subscribes(endpoint, &event.event))
+    {
         deliver_to_endpoint(client, config, endpoint, &event, &payload).await;
     }
 }
@@ -98,7 +102,11 @@ async fn deliver_to_endpoint(
             .header("x-cube-event", event.event.as_str())
             .header("x-cube-timestamp", event.timestamp.to_rfc3339())
             .body(payload.to_vec());
-        if let Some(secret) = endpoint.secret.as_deref().filter(|secret| !secret.is_empty()) {
+        if let Some(secret) = endpoint
+            .secret
+            .as_deref()
+            .filter(|secret| !secret.is_empty())
+        {
             request = request.header("x-cube-signature-256", signature(secret, payload));
         }
         match request.send().await {
@@ -107,8 +115,12 @@ async fn deliver_to_endpoint(
                 warn!(url = %endpoint.url, status = %response.status(), event = %event.event, "webhook delivery rejected without retry");
                 return;
             }
-            Ok(response) => warn!(url = %endpoint.url, status = %response.status(), event = %event.event, attempt, "webhook delivery failed"),
-            Err(error) => warn!(url = %endpoint.url, error = %error, event = %event.event, attempt, "webhook delivery request failed"),
+            Ok(response) => {
+                warn!(url = %endpoint.url, status = %response.status(), event = %event.event, attempt, "webhook delivery failed")
+            }
+            Err(error) => {
+                warn!(url = %endpoint.url, error = %error, event = %event.event, attempt, "webhook delivery request failed")
+            }
         }
         if attempt < config.max_retries {
             let factor = 1u32.checked_shl(attempt.min(16) as u32).unwrap_or(u32::MAX);
@@ -119,11 +131,14 @@ async fn deliver_to_endpoint(
 }
 
 fn should_retry_status(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
 }
 
 fn signature(secret: &str, payload: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(payload);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -152,17 +167,126 @@ impl Logger for HttpLogger {
 mod tests {
     use super::*;
     use crate::logging::LogLevel;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post, Router};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{sync::Semaphore, task::JoinHandle};
+
+    #[derive(Clone)]
+    struct MockState {
+        requests: Arc<Mutex<Vec<CapturedRequest>>>,
+        statuses: Arc<Mutex<VecDeque<StatusCode>>>,
+        gate: Option<Arc<Semaphore>>,
+    }
+
+    struct CapturedRequest {
+        headers: HeaderMap,
+        body: Vec<u8>,
+    }
+
+    struct MockServer {
+        url: String,
+        requests: Arc<Mutex<Vec<CapturedRequest>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl MockServer {
+        async fn start(statuses: Vec<StatusCode>) -> Self {
+            Self::start_with_gate(statuses, None).await
+        }
+
+        async fn start_with_gate(statuses: Vec<StatusCode>, gate: Option<Arc<Semaphore>>) -> Self {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let state = MockState {
+                requests: requests.clone(),
+                statuses: Arc::new(Mutex::new(statuses.into())),
+                gate,
+            };
+            let app = Router::new()
+                .route("/", post(capture_request))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                url: format!("http://{address}"),
+                requests,
+                task,
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn capture_request(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        state.requests.lock().unwrap().push(CapturedRequest {
+            headers,
+            body: body.to_vec(),
+        });
+        if let Some(gate) = state.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        state
+            .statuses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(StatusCode::NO_CONTENT)
+    }
+
+    fn endpoint(url: &str, events: &[&str], secret: Option<&str>) -> WebhookEndpointConfig {
+        WebhookEndpointConfig {
+            url: url.to_string(),
+            events: events.iter().map(|event| (*event).to_string()).collect(),
+            secret: secret.map(str::to_string),
+        }
+    }
+
+    fn config(endpoints: Vec<WebhookEndpointConfig>) -> HttpLoggerConfig {
+        HttpLoggerConfig {
+            endpoints,
+            retry_base: Duration::ZERO,
+            ..Default::default()
+        }
+    }
+
+    fn event(name: &str) -> LogEvent {
+        LogEvent::new(LogLevel::Info, name).field("sandbox_id", "sbx-1")
+    }
+
+    async fn wait_for_requests(server: &MockServer, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while server.request_count() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn filters_subscriptions_and_signs_payloads() {
-        let endpoint = WebhookEndpointConfig {
-            url: "http://localhost".to_string(),
-            events: vec!["sandbox.created".to_string()],
-            secret: Some("secret".to_string()),
-        };
-        assert!(subscribes(&endpoint, "sandbox.created"));
-        assert!(!subscribes(&endpoint, "sandbox.deleted"));
+        let selected = endpoint("http://localhost", &["sandbox.created"], Some("secret"));
+        let wildcard = endpoint("http://localhost", &[], None);
+        assert!(subscribes(&selected, "sandbox.created"));
+        assert!(!subscribes(&selected, "sandbox.deleted"));
+        assert!(subscribes(&wildcard, "sandbox.deleted"));
         assert_eq!(
             signature("secret", b"payload"),
             "sha256=b82fcb791acec57859b989b430a826488ce2e479fdf92326bd0a2e8375a42ba4"
@@ -170,35 +294,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivers_selected_event_with_signature() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (request_tx, request_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let size = stream.read(&mut request).await.unwrap();
-            request.truncate(size);
-            request_tx.send(String::from_utf8(request).unwrap()).unwrap();
-            stream.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n").await.unwrap();
-        });
-        let logger = HttpLogger::new(HttpLoggerConfig {
-            endpoints: vec![WebhookEndpointConfig {
-                url: format!("http://{address}"),
-                events: vec!["sandbox.created".to_string()],
-                secret: Some("secret".to_string()),
-            }],
-            ..Default::default()
-        });
-        logger
-            .log(LogEvent::new(LogLevel::Info, "sandbox.created").field("sandbox_id", "sbx-1"))
-            .await;
-        let request = tokio::time::timeout(Duration::from_secs(2), request_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(request.contains("x-cube-event: sandbox.created"));
-        assert!(request.contains("x-cube-signature-256: sha256="));
-        assert!(request.contains("sandbox_id"));
+    async fn delivers_selected_event_with_exact_payload_and_signature() {
+        let server = MockServer::start(vec![StatusCode::NO_CONTENT]).await;
+        let logger = HttpLogger::new(config(vec![endpoint(
+            &server.url,
+            &["sandbox.created"],
+            Some("secret"),
+        )]));
+
+        logger.log(event("sandbox.deleted")).await;
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(payload["event"], "sandbox.created");
+        assert_eq!(payload["sandbox_id"], "sbx-1");
+        assert_eq!(payload["level"], "info");
+        assert_eq!(
+            request.headers["x-cube-event"].to_str().unwrap(),
+            "sandbox.created"
+        );
+        assert_eq!(
+            request.headers["content-type"].to_str().unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            request.headers["x-cube-signature-256"].to_str().unwrap(),
+            signature("secret", &request.body)
+        );
+        let header_timestamp = chrono::DateTime::parse_from_rfc3339(
+            request.headers["x-cube-timestamp"].to_str().unwrap(),
+        )
+        .unwrap();
+        let payload_timestamp =
+            chrono::DateTime::parse_from_rfc3339(payload["timestamp"].as_str().unwrap()).unwrap();
+        assert_eq!(header_timestamp, payload_timestamp);
+    }
+
+    #[tokio::test]
+    async fn delivers_to_all_matching_endpoints_and_supports_wildcard() {
+        let selected = MockServer::start(vec![]).await;
+        let wildcard = MockServer::start(vec![]).await;
+        let logger = HttpLogger::new(config(vec![
+            endpoint(&selected.url, &["sandbox.created"], None),
+            endpoint(&wildcard.url, &[], None),
+        ]));
+
+        logger.log(event("sandbox.created")).await;
+        logger.log(event("sandbox.deleted")).await;
+        logger.flush().await;
+
+        assert_eq!(selected.request_count(), 1);
+        assert_eq!(wildcard.request_count(), 2);
+        for request in wildcard.requests.lock().unwrap().iter() {
+            assert!(!request.headers.contains_key("x-cube-signature-256"));
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_transient_statuses_until_delivery_succeeds() {
+        let server = MockServer::start(vec![
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::NO_CONTENT,
+        ])
+        .await;
+        let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
+        logger_config.max_retries = 3;
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+
+        assert_eq!(server.request_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_permanent_client_error() {
+        let server = MockServer::start(vec![StatusCode::BAD_REQUEST, StatusCode::NO_CONTENT]).await;
+        let logger = HttpLogger::new(config(vec![endpoint(&server.url, &[], None)]));
+
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stops_after_configured_retry_limit() {
+        let server = MockServer::start(vec![StatusCode::INTERNAL_SERVER_ERROR; 4]).await;
+        let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
+        logger_config.max_retries = 2;
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+
+        assert_eq!(server.request_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn retries_timed_out_requests() {
+        let gate = Arc::new(Semaphore::new(0));
+        let server = MockServer::start_with_gate(vec![], Some(gate)).await;
+        let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
+        logger_config.max_retries = 1;
+        logger_config.timeout = Duration::from_millis(20);
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn drops_event_without_blocking_when_queue_is_full() {
+        let gate = Arc::new(Semaphore::new(0));
+        let server = MockServer::start_with_gate(vec![], Some(gate.clone())).await;
+        let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
+        logger_config.queue_capacity = 1;
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        wait_for_requests(&server, 1).await;
+        logger.log(event("sandbox.paused")).await;
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            logger.log(event("sandbox.resumed")),
+        )
+        .await
+        .unwrap();
+
+        gate.add_permits(2);
+        logger.flush().await;
+        assert_eq!(server.request_count(), 2);
     }
 }

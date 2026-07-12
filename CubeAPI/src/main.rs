@@ -199,7 +199,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()> {
-    use logging::{arc, file::FileLogger, filtered::FilteredLogger, http::{HttpLogger, HttpLoggerConfig}, multi::MultiLogger, LogLevel};
+    use logging::{
+        arc,
+        file::FileLogger,
+        filtered::FilteredLogger,
+        http::{HttpLogger, HttpLoggerConfig},
+        multi::MultiLogger,
+        LogLevel,
+    };
 
     // ── Logger ────────────────────────────────────────────────────────────
     let min_level = if debug {

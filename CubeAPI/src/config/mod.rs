@@ -141,13 +141,16 @@ fn default_webhook_endpoints() -> Vec<WebhookEndpointConfig> {
         Ok(value) if !value.trim().is_empty() => value,
         _ => return Vec::new(),
     };
-    match serde_json::from_str(&raw) {
+    match parse_webhook_endpoints(&raw) {
         Ok(endpoints) => endpoints,
         Err(error) => {
             tracing::warn!(error = %error, "ignoring invalid CUBE_API_WEBHOOK_ENDPOINTS JSON");
             Vec::new()
         }
     }
+}
+fn parse_webhook_endpoints(raw: &str) -> Result<Vec<WebhookEndpointConfig>, serde_json::Error> {
+    serde_json::from_str(raw)
 }
 fn default_webhook_max_retries() -> usize {
     std::env::var("CUBE_API_WEBHOOK_MAX_RETRIES")
@@ -211,5 +214,33 @@ impl Default for ServerConfig {
             webhook_timeout_ms: default_webhook_timeout_ms(),
             webhook_retry_base_ms: default_webhook_retry_base_ms(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_webhook_endpoints_and_optional_fields() {
+        let endpoints = parse_webhook_endpoints(
+            r#"[
+                {"url":"https://first.example/hooks","events":["sandbox.created"],"secret":"secret"},
+                {"url":"https://second.example/hooks"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].events, ["sandbox.created"]);
+        assert_eq!(endpoints[0].secret.as_deref(), Some("secret"));
+        assert!(endpoints[1].events.is_empty());
+        assert!(endpoints[1].secret.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_webhook_endpoint_json() {
+        assert!(parse_webhook_endpoints("not-json").is_err());
+        assert!(parse_webhook_endpoints(r#"[{"events":[]}]"#).is_err());
     }
 }
