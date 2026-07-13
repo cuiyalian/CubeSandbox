@@ -16,6 +16,9 @@ MAX_FUTURE_SKEW_SECONDS = 30
 
 class Receiver(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path != "/webhooks/cube":
+            self.send_error(404, "not found")
+            return
         size = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(size)
         received = self.headers.get("X-Cube-Signature-256", "")

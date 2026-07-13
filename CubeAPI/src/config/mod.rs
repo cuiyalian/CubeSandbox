@@ -2,17 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use serde::Deserialize;
+use serde::{de::Error as _, Deserialize, Deserializer};
 
 /// One outbound Webhook subscription. Configure subscriptions as a JSON array
 /// in `CUBE_API_WEBHOOK_ENDPOINTS`.
 #[derive(Debug, Deserialize, Clone)]
 pub struct WebhookEndpointConfig {
+    #[serde(deserialize_with = "deserialize_webhook_url")]
     pub url: String,
     #[serde(default)]
     pub events: Vec<String>,
     #[serde(default)]
     pub secret: Option<String>,
+}
+
+fn deserialize_webhook_url<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    let url = reqwest::Url::parse(&value).map_err(D::Error::custom)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(D::Error::custom("webhook URL must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(D::Error::custom(
+            "webhook URL must not contain userinfo credentials",
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -242,5 +260,9 @@ mod tests {
     fn rejects_invalid_webhook_endpoint_json() {
         assert!(parse_webhook_endpoints("not-json").is_err());
         assert!(parse_webhook_endpoints(r#"[{"events":[]}]"#).is_err());
+        assert!(parse_webhook_endpoints(r#"[{"url":"ftp://example.com/hook"}]"#).is_err());
+        assert!(
+            parse_webhook_endpoints(r#"[{"url":"https://user:secret@example.com/hook"}]"#).is_err()
+        );
     }
 }

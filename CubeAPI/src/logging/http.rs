@@ -6,6 +6,7 @@
 
 use super::{LogEvent, Logger};
 use async_trait::async_trait;
+use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use reqwest::StatusCode;
@@ -23,6 +24,7 @@ pub struct HttpLoggerConfig {
     pub timeout: Duration,
     pub retry_base: Duration,
     pub queue_capacity: usize,
+    pub flush_timeout: Duration,
 }
 
 impl Default for HttpLoggerConfig {
@@ -33,6 +35,7 @@ impl Default for HttpLoggerConfig {
             timeout: Duration::from_secs(5),
             retry_base: Duration::from_millis(250),
             queue_capacity: 1024,
+            flush_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -40,6 +43,7 @@ impl Default for HttpLoggerConfig {
 #[derive(Clone)]
 pub struct HttpLogger {
     workers: Vec<EndpointWorker>,
+    flush_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -53,6 +57,18 @@ enum Message {
     Flush(oneshot::Sender<()>),
 }
 
+#[derive(Clone, Copy)]
+struct DeliveryConfig {
+    max_retries: usize,
+    retry_base: Duration,
+}
+
+struct PreparedRequest {
+    payload: Bytes,
+    timestamp: String,
+    signature: Option<String>,
+}
+
 impl HttpLogger {
     pub fn new(config: HttpLoggerConfig) -> Self {
         let client = reqwest::Client::builder()
@@ -60,32 +76,44 @@ impl HttpLogger {
             .build()
             .expect("webhook HTTP client configuration is valid");
 
+        let delivery_config = DeliveryConfig {
+            max_retries: config.max_retries,
+            retry_base: config.retry_base,
+        };
+        let flush_timeout = config.flush_timeout;
         let workers = config
             .endpoints
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|endpoint| {
                 let (tx, mut rx) = mpsc::channel(config.queue_capacity.max(1));
                 let client = client.clone();
-                let worker_config = config.clone();
                 let worker_endpoint = endpoint.clone();
                 tokio::spawn(async move {
                     while let Some(message) = rx.recv().await {
                         match message {
                             Message::Event(event) => {
                                 let payload = match serde_json::to_vec(&event) {
-                                    Ok(payload) => payload,
+                                    Ok(payload) => Bytes::from(payload),
                                     Err(error) => {
                                         error!(error = %error, event = %event.event, "webhook payload serialization failed");
                                         continue;
                                     }
                                 };
+                                let request = PreparedRequest {
+                                    signature: worker_endpoint
+                                        .secret
+                                        .as_deref()
+                                        .filter(|secret| !secret.is_empty())
+                                        .map(|secret| signature(secret, &payload)),
+                                    timestamp: event.timestamp.to_rfc3339(),
+                                    payload,
+                                };
                                 deliver_to_endpoint(
                                     &client,
-                                    &worker_config,
+                                    delivery_config,
                                     &worker_endpoint,
                                     &event,
-                                    &payload,
+                                    &request,
                                 )
                                 .await;
                             }
@@ -99,7 +127,10 @@ impl HttpLogger {
             })
             .collect();
 
-        Self { workers }
+        Self {
+            workers,
+            flush_timeout,
+        }
     }
 }
 
@@ -109,43 +140,52 @@ fn subscribes(endpoint: &WebhookEndpointConfig, event: &str) -> bool {
 
 async fn deliver_to_endpoint(
     client: &reqwest::Client,
-    config: &HttpLoggerConfig,
+    config: DeliveryConfig,
     endpoint: &WebhookEndpointConfig,
     event: &LogEvent,
-    payload: &[u8],
-) {
+    prepared: &PreparedRequest,
+) -> usize {
+    let endpoint_label = endpoint_label(&endpoint.url);
     for attempt in 0..=config.max_retries {
         let mut request = client
             .post(endpoint.url.as_str())
             .header("content-type", "application/json")
             .header("x-cube-event", event.event.as_str())
-            .header("x-cube-timestamp", event.timestamp.to_rfc3339())
-            .body(payload.to_vec());
-        if let Some(secret) = endpoint
-            .secret
-            .as_deref()
-            .filter(|secret| !secret.is_empty())
-        {
-            request = request.header("x-cube-signature-256", signature(secret, payload));
+            .header("x-cube-timestamp", prepared.timestamp.as_str())
+            .body(prepared.payload.clone());
+        if let Some(signature) = &prepared.signature {
+            request = request.header("x-cube-signature-256", signature);
         }
         match request.send().await {
-            Ok(response) if response.status().is_success() => return,
+            Ok(response) if response.status().is_success() => return attempt + 1,
             Ok(response) if !should_retry_status(response.status()) => {
-                warn!(url = %endpoint.url, status = %response.status(), event = %event.event, "webhook delivery rejected without retry");
-                return;
+                warn!(url = %endpoint_label, status = %response.status(), event = %event.event, "webhook delivery rejected without retry");
+                return attempt + 1;
             }
             Ok(response) => {
-                warn!(url = %endpoint.url, status = %response.status(), event = %event.event, attempt, "webhook delivery failed")
+                warn!(url = %endpoint_label, status = %response.status(), event = %event.event, attempt, "webhook delivery failed")
             }
             Err(error) => {
-                warn!(url = %endpoint.url, error = %error, event = %event.event, attempt, "webhook delivery request failed")
+                warn!(url = %endpoint_label, error = %error.without_url(), event = %event.event, attempt, "webhook delivery request failed")
             }
         }
         if attempt < config.max_retries {
             tokio::time::sleep(retry_delay(config.retry_base, attempt)).await;
         }
     }
-    error!(url = %endpoint.url, event = %event.event, "webhook delivery exhausted retries");
+    error!(url = %endpoint_label, event = %event.event, "webhook delivery exhausted retries");
+    config.max_retries.saturating_add(1)
+}
+
+fn endpoint_label(value: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(value) else {
+        return "<invalid webhook URL>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn retry_delay(base: Duration, attempt: usize) -> Duration {
@@ -184,7 +224,7 @@ impl Logger for HttpLogger {
             if let Err(error) = worker.tx.try_send(Message::Event(event.clone())) {
                 warn!(
                     error = %error,
-                    url = %worker.endpoint.url,
+                    url = %endpoint_label(&worker.endpoint.url),
                     event = %event.event,
                     "webhook endpoint queue is full or stopped; dropping event"
                 );
@@ -193,15 +233,21 @@ impl Logger for HttpLogger {
     }
 
     async fn flush(&self) {
-        let mut replies = Vec::with_capacity(self.workers.len());
-        for worker in &self.workers {
-            let (tx, rx) = oneshot::channel();
-            if worker.tx.send(Message::Flush(tx)).await.is_ok() {
-                replies.push(rx);
+        let result = tokio::time::timeout(self.flush_timeout, async {
+            let mut replies = Vec::with_capacity(self.workers.len());
+            for worker in &self.workers {
+                let (tx, rx) = oneshot::channel();
+                if worker.tx.send(Message::Flush(tx)).await.is_ok() {
+                    replies.push(rx);
+                }
             }
-        }
-        for reply in replies {
-            let _ = reply.await;
+            for reply in replies {
+                let _ = reply.await;
+            }
+        })
+        .await;
+        if result.is_err() {
+            warn!(timeout_ms = %self.flush_timeout.as_millis(), "webhook flush timed out");
         }
     }
 
@@ -341,6 +387,14 @@ mod tests {
         assert_eq!(retry_delay(Duration::ZERO, 4), Duration::ZERO);
         let delay = retry_delay(Duration::from_millis(100), 2);
         assert!((Duration::from_millis(400)..=Duration::from_millis(600)).contains(&delay));
+        assert_eq!(
+            endpoint_label("https://user:secret@example.com/hook?token=secret#fragment"),
+            "https://example.com/hook"
+        );
+        assert!(should_retry_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(should_retry_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(should_retry_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!should_retry_status(StatusCode::BAD_REQUEST));
     }
 
     #[tokio::test]
@@ -468,6 +522,51 @@ mod tests {
         logger.flush().await;
 
         assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_transport_errors_until_exhausted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let endpoint = endpoint(&url, &[], None);
+        let event = event("sandbox.created");
+        let payload = Bytes::from(serde_json::to_vec(&event).unwrap());
+        let prepared = PreparedRequest {
+            signature: None,
+            timestamp: event.timestamp.to_rfc3339(),
+            payload,
+        };
+        let attempts = deliver_to_endpoint(
+            &reqwest::Client::new(),
+            DeliveryConfig {
+                max_retries: 2,
+                retry_base: Duration::ZERO,
+            },
+            &endpoint,
+            &event,
+            &prepared,
+        )
+        .await;
+
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn flush_returns_after_configured_timeout() {
+        let gate = Arc::new(Semaphore::new(0));
+        let server = MockServer::start_with_gate(vec![], Some(gate.clone())).await;
+        let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
+        logger_config.flush_timeout = Duration::from_millis(20);
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        wait_for_requests(&server, 1).await;
+        tokio::time::timeout(Duration::from_millis(200), logger.flush())
+            .await
+            .unwrap();
+        gate.add_permits(1);
     }
 
     #[tokio::test]
