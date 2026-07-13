@@ -5,10 +5,13 @@ import hashlib
 import hmac
 import json
 import os
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 SECRET = os.environ.get("CUBE_WEBHOOK_SECRET", "")
+MAX_AGE_SECONDS = int(os.environ.get("CUBE_WEBHOOK_MAX_AGE_SECONDS", "300"))
+MAX_FUTURE_SKEW_SECONDS = 30
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -25,6 +28,25 @@ class Receiver(BaseHTTPRequestHandler):
             event = json.loads(body)
         except json.JSONDecodeError:
             self.send_error(400, "invalid JSON")
+            return
+        timestamp = event.get("timestamp", "")
+        header_timestamp = self.headers.get("X-Cube-Timestamp", "")
+        try:
+            observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            header_observed = datetime.fromisoformat(
+                header_timestamp.replace("Z", "+00:00")
+            )
+            if observed.tzinfo is None or header_observed.tzinfo is None:
+                raise ValueError("timestamp must include a timezone")
+        except (TypeError, ValueError):
+            self.send_error(401, "invalid webhook timestamp")
+            return
+        if header_observed != observed:
+            self.send_error(401, "webhook timestamp mismatch")
+            return
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        if age > MAX_AGE_SECONDS or age < -MAX_FUTURE_SKEW_SECONDS:
+            self.send_error(401, "stale webhook timestamp")
             return
         print(json.dumps(event, ensure_ascii=False))
         self.send_response(204)

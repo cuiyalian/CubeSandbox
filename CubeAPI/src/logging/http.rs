@@ -7,6 +7,7 @@
 use super::{LogEvent, Logger};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+use rand::Rng;
 use reqwest::StatusCode;
 use sha2::Sha256;
 use std::time::Duration;
@@ -141,11 +142,22 @@ async fn deliver_to_endpoint(
             }
         }
         if attempt < config.max_retries {
-            let factor = 1u32.checked_shl(attempt.min(16) as u32).unwrap_or(u32::MAX);
-            tokio::time::sleep(config.retry_base.saturating_mul(factor)).await;
+            tokio::time::sleep(retry_delay(config.retry_base, attempt)).await;
         }
     }
     error!(url = %endpoint.url, event = %event.event, "webhook delivery exhausted retries");
+}
+
+fn retry_delay(base: Duration, attempt: usize) -> Duration {
+    let factor = 1u32.checked_shl(attempt.min(16) as u32).unwrap_or(u32::MAX);
+    let exponential = base.saturating_mul(factor);
+    let max_jitter_ms = (exponential / 2).as_millis().min(u64::MAX as u128) as u64;
+    if max_jitter_ms == 0 {
+        return exponential;
+    }
+    exponential.saturating_add(Duration::from_millis(
+        rand::thread_rng().gen_range(0..=max_jitter_ms),
+    ))
 }
 
 fn should_retry_status(status: StatusCode) -> bool {
@@ -326,6 +338,9 @@ mod tests {
             signature("secret", b"payload"),
             "sha256=b82fcb791acec57859b989b430a826488ce2e479fdf92326bd0a2e8375a42ba4"
         );
+        assert_eq!(retry_delay(Duration::ZERO, 4), Duration::ZERO);
+        let delay = retry_delay(Duration::from_millis(100), 2);
+        assert!((Duration::from_millis(400)..=Duration::from_millis(600)).contains(&delay));
     }
 
     #[tokio::test]
@@ -387,6 +402,14 @@ mod tests {
         for request in wildcard.requests.lock().unwrap().iter() {
             assert!(!request.headers.contains_key("x-cube-signature-256"));
         }
+
+        let empty_secret = MockServer::start(vec![]).await;
+        let logger = HttpLogger::new(config(vec![endpoint(&empty_secret.url, &[], Some(""))]));
+        logger.log(event("sandbox.created")).await;
+        logger.flush().await;
+        assert!(!empty_secret.requests.lock().unwrap()[0]
+            .headers
+            .contains_key("x-cube-signature-256"));
     }
 
     #[tokio::test]
