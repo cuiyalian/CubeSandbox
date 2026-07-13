@@ -55,8 +55,19 @@ class Receiver(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self.send_error(400, "invalid JSON")
             return
-        timestamp = event.get("timestamp", "")
+        if not isinstance(event, dict):
+            self.send_error(400, "invalid event JSON")
+            return
+        timestamp = event.get("timestamp")
+        event_name = event.get("event")
         header_timestamp = self.headers.get("X-Cube-Timestamp", "")
+        header_event = self.headers.get("X-Cube-Event", "")
+        if not isinstance(event_name, str) or header_event != event_name:
+            self.send_error(401, "webhook event mismatch")
+            return
+        if not isinstance(timestamp, str):
+            self.send_error(401, "invalid webhook timestamp")
+            return
         try:
             observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
             header_observed = datetime.fromisoformat(

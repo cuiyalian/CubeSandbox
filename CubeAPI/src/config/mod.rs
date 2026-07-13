@@ -3,10 +3,11 @@
 //
 
 use serde::{de::Error as _, Deserialize, Deserializer};
+use std::fmt;
 
 /// One outbound Webhook subscription. Configure subscriptions as a JSON array
 /// in `CUBE_API_WEBHOOK_ENDPOINTS`.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct WebhookEndpointConfig {
     #[serde(deserialize_with = "deserialize_webhook_url")]
     pub url: String,
@@ -14,6 +15,17 @@ pub struct WebhookEndpointConfig {
     pub events: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_webhook_secret")]
     pub secret: Option<String>,
+}
+
+impl fmt::Debug for WebhookEndpointConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebhookEndpointConfig")
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 fn deserialize_webhook_url<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -266,6 +278,9 @@ mod tests {
         assert_eq!(endpoints.len(), 2);
         assert_eq!(endpoints[0].events, ["sandbox.created"]);
         assert_eq!(endpoints[0].secret.as_deref(), Some("shared-secret-123"));
+        let debug = format!("{:?}", endpoints[0]);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("shared-secret-123"));
         assert!(endpoints[1].events.is_empty());
         assert!(endpoints[1].secret.is_none());
     }

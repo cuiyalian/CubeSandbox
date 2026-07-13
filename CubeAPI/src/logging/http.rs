@@ -11,6 +11,7 @@
 use super::{LogEvent, Logger};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::join_all;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use reqwest::StatusCode;
@@ -23,13 +24,24 @@ use crate::config::WebhookEndpointConfig;
 
 const MAX_DELIVERY_DURATION: Duration = Duration::from_secs(30);
 
+/// Configuration for asynchronous Webhook delivery.
+///
+/// Each endpoint owns a bounded worker queue. HTTP attempts use `timeout`,
+/// retries use exponential backoff based on `retry_base`, and `flush_timeout`
+/// bounds how long shutdown waits for queued deliveries.
 #[derive(Debug, Clone)]
 pub struct HttpLoggerConfig {
+    /// Webhook subscriptions, each backed by an independent worker.
     pub endpoints: Vec<WebhookEndpointConfig>,
+    /// Retry attempts after the initial HTTP request.
     pub max_retries: usize,
+    /// HTTP timeout applied to each delivery attempt.
     pub timeout: Duration,
+    /// Base delay for exponential retry backoff.
     pub retry_base: Duration,
+    /// Maximum queued events per endpoint before new events are dropped.
     pub queue_capacity: usize,
+    /// Maximum time [`Logger::flush`] waits for all endpoint workers.
     pub flush_timeout: Duration,
 }
 
@@ -46,6 +58,10 @@ impl Default for HttpLoggerConfig {
     }
 }
 
+/// Asynchronous structured-event logger that delivers JSON to HTTP endpoints.
+///
+/// Logging serializes an event once and enqueues it without waiting for network
+/// I/O. Each configured endpoint is isolated behind its own bounded worker.
 #[derive(Clone)]
 pub struct HttpLogger {
     workers: Vec<EndpointWorker>,
@@ -79,6 +95,11 @@ struct PreparedEvent {
 }
 
 impl HttpLogger {
+    /// Creates the logger and spawns one Tokio worker task per endpoint.
+    ///
+    /// This must be called inside a Tokio runtime. Events are delivered in
+    /// queue order for each endpoint; full endpoint queues drop new events
+    /// without blocking other endpoints.
     pub fn new(config: HttpLoggerConfig) -> Self {
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
@@ -266,16 +287,14 @@ impl Logger for HttpLogger {
 
     async fn flush(&self) {
         let result = tokio::time::timeout(self.flush_timeout, async {
-            let mut replies = Vec::with_capacity(self.workers.len());
-            for worker in &self.workers {
+            let replies = join_all(self.workers.iter().map(|worker| async {
                 let (tx, rx) = oneshot::channel();
-                if worker.tx.send(Message::Flush(tx)).await.is_ok() {
-                    replies.push(rx);
-                }
-            }
-            for reply in replies {
-                let _ = reply.await;
-            }
+                worker.tx.send(Message::Flush(tx)).await.ok().map(|_| rx)
+            }))
+            .await;
+            // Workers consume messages serially, so each acknowledgement means
+            // every event queued ahead of this Flush has finished delivery.
+            join_all(replies.into_iter().flatten()).await;
         })
         .await;
         if result.is_err() {

@@ -31,7 +31,7 @@ Restart CubeAPI, then create, pause, resume, or delete a sandbox. The receiver p
 
 `X-Cube-Signature-256` is `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw request body. Receivers that do not support this verification header can omit `secret`.
 
-After verifying the signature, receivers that trigger operational actions should reject replayed events. This example requires `X-Cube-Timestamp` to match the signed body timestamp and accepts events for five minutes, with 30 seconds of future clock skew. Keep receiver clocks synchronized and adjust `CUBE_WEBHOOK_MAX_AGE_SECONDS` only when delivery retries require a larger window.
+After verifying the signature, receivers that trigger operational actions should reject replayed events. The signed body is authoritative: this example requires `X-Cube-Event` and `X-Cube-Timestamp` to match the body fields, and accepts events for five minutes, with 30 seconds of future clock skew. Keep receiver clocks synchronized and adjust `CUBE_WEBHOOK_MAX_AGE_SECONDS` only when delivery retries require a larger window.
 
 The example limits request bodies to 1 MiB and aborts socket reads after 30 seconds.
 
