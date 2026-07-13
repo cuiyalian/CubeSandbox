@@ -25,4 +25,6 @@ Restart CubeAPI, then create, pause, resume, or delete a sandbox. The receiver p
 }
 ```
 
-`X-Cube-Signature-256` is `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw request body. For a WeCom bot or generic alerting gateway, use its incoming Webhook URL as `url`; leave `secret` out when that receiver does not support this verification header.
+`X-Cube-Signature-256` is `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw request body. Receivers that do not support this verification header can omit `secret`.
+
+Generic alerting products may require a product-specific payload rather than the CubeSandbox event schema. For example, a WeCom bot expects a `msgtype` message and cannot be used as an endpoint directly. Put an adapter such as this receiver in front of those products and translate the verified event into their required payload.

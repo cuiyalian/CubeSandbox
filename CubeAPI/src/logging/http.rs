@@ -38,6 +38,12 @@ impl Default for HttpLoggerConfig {
 
 #[derive(Clone)]
 pub struct HttpLogger {
+    workers: Vec<EndpointWorker>,
+}
+
+#[derive(Clone)]
+struct EndpointWorker {
+    endpoint: WebhookEndpointConfig,
     tx: mpsc::Sender<Message>,
 }
 
@@ -48,39 +54,51 @@ enum Message {
 
 impl HttpLogger {
     pub fn new(config: HttpLoggerConfig) -> Self {
-        let (tx, mut rx) = mpsc::channel(config.queue_capacity.max(1));
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
             .build()
             .expect("webhook HTTP client configuration is valid");
-        tokio::spawn(async move {
-            while let Some(message) = rx.recv().await {
-                match message {
-                    Message::Event(event) => deliver_event(&client, &config, event).await,
-                    Message::Flush(reply) => {
-                        let _ = reply.send(());
-                    }
-                }
-            }
-        });
-        Self { tx }
-    }
-}
 
-async fn deliver_event(client: &reqwest::Client, config: &HttpLoggerConfig, event: LogEvent) {
-    let payload = match serde_json::to_vec(&event) {
-        Ok(payload) => payload,
-        Err(error) => {
-            error!(error = %error, event = %event.event, "webhook payload serialization failed");
-            return;
-        }
-    };
-    for endpoint in config
-        .endpoints
-        .iter()
-        .filter(|endpoint| subscribes(endpoint, &event.event))
-    {
-        deliver_to_endpoint(client, config, endpoint, &event, &payload).await;
+        let workers = config
+            .endpoints
+            .iter()
+            .cloned()
+            .map(|endpoint| {
+                let (tx, mut rx) = mpsc::channel(config.queue_capacity.max(1));
+                let client = client.clone();
+                let worker_config = config.clone();
+                let worker_endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    while let Some(message) = rx.recv().await {
+                        match message {
+                            Message::Event(event) => {
+                                let payload = match serde_json::to_vec(&event) {
+                                    Ok(payload) => payload,
+                                    Err(error) => {
+                                        error!(error = %error, event = %event.event, "webhook payload serialization failed");
+                                        continue;
+                                    }
+                                };
+                                deliver_to_endpoint(
+                                    &client,
+                                    &worker_config,
+                                    &worker_endpoint,
+                                    &event,
+                                    &payload,
+                                )
+                                .await;
+                            }
+                            Message::Flush(reply) => {
+                                let _ = reply.send(());
+                            }
+                        }
+                    }
+                });
+                EndpointWorker { endpoint, tx }
+            })
+            .collect();
+
+        Self { workers }
     }
 }
 
@@ -146,15 +164,32 @@ fn signature(secret: &str, payload: &[u8]) -> String {
 #[async_trait]
 impl Logger for HttpLogger {
     async fn log(&self, event: LogEvent) {
-        if let Err(error) = self.tx.try_send(Message::Event(event)) {
-            warn!(error = %error, "webhook queue is full or stopped; dropping event");
+        for worker in self
+            .workers
+            .iter()
+            .filter(|worker| subscribes(&worker.endpoint, &event.event))
+        {
+            if let Err(error) = worker.tx.try_send(Message::Event(event.clone())) {
+                warn!(
+                    error = %error,
+                    url = %worker.endpoint.url,
+                    event = %event.event,
+                    "webhook endpoint queue is full or stopped; dropping event"
+                );
+            }
         }
     }
 
     async fn flush(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(Message::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
+        let mut replies = Vec::with_capacity(self.workers.len());
+        for worker in &self.workers {
+            let (tx, rx) = oneshot::channel();
+            if worker.tx.send(Message::Flush(tx)).await.is_ok() {
+                replies.push(rx);
+            }
+        }
+        for reply in replies {
+            let _ = reply.await;
         }
     }
 
@@ -433,5 +468,30 @@ mod tests {
         gate.add_permits(2);
         logger.flush().await;
         assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn slow_endpoint_does_not_block_other_endpoints() {
+        let gate = Arc::new(Semaphore::new(0));
+        let slow = MockServer::start_with_gate(vec![], Some(gate.clone())).await;
+        let healthy = MockServer::start(vec![]).await;
+        let mut logger_config = config(vec![
+            endpoint(&slow.url, &[], None),
+            endpoint(&healthy.url, &[], None),
+        ]);
+        logger_config.max_retries = 0;
+        let logger = HttpLogger::new(logger_config);
+
+        logger.log(event("sandbox.created")).await;
+        wait_for_requests(&slow, 1).await;
+        wait_for_requests(&healthy, 1).await;
+
+        logger.log(event("sandbox.paused")).await;
+        wait_for_requests(&healthy, 2).await;
+        assert_eq!(slow.request_count(), 1);
+
+        gate.add_permits(2);
+        logger.flush().await;
+        assert_eq!(slow.request_count(), 2);
     }
 }

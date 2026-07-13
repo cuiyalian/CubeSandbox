@@ -87,7 +87,7 @@ export CUBE_API_WEBHOOK_ENDPOINTS='[
 ]'
 ```
 
-Each successful lifecycle operation adds an event to a bounded background queue, so an unreachable receiver never delays the sandbox API response. A receiver returning 5xx, 408, or 429 is retried with exponential backoff; other 4xx responses are logged but not retried. A full queue drops the event and emits a warning rather than blocking the API.
+Each successful lifecycle operation adds an event to a bounded per-endpoint background queue, so an unreachable receiver neither delays the sandbox API response nor blocks healthy subscriptions. Delivery remains ordered within each endpoint. A receiver returning 5xx, 408, or 429 is retried with exponential backoff; other 4xx responses are logged but not retried. A full endpoint queue drops the event for that endpoint and emits a warning rather than blocking the API.
 
 The HTTP request body is the structured event JSON. It always includes `event`, `timestamp`, `level`, and event fields such as `sandbox_id`; `sandbox.created` also includes `template_id`. The following headers are supplied:
 
