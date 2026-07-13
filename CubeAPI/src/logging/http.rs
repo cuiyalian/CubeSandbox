@@ -3,6 +3,10 @@
 //
 
 //! Asynchronous outbound Webhook backend for selected structured events.
+//!
+//! Callers must externally order [`Logger::log`] and [`Logger::flush`] calls.
+//! A flush waits for events already queued on every endpoint worker, but does
+//! not define ordering for log calls that execute concurrently with it.
 
 use super::{LogEvent, Logger};
 use async_trait::async_trait;
@@ -16,6 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use crate::config::WebhookEndpointConfig;
+
+const MAX_DELIVERY_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct HttpLoggerConfig {
@@ -62,11 +68,12 @@ enum Message {
 struct DeliveryConfig {
     max_retries: usize,
     retry_base: Duration,
+    max_duration: Duration,
 }
 
 #[derive(Clone)]
 struct PreparedEvent {
-    event: LogEvent,
+    event_name: String,
     payload: Bytes,
     timestamp: String,
 }
@@ -82,6 +89,7 @@ impl HttpLogger {
         let delivery_config = DeliveryConfig {
             max_retries: config.max_retries,
             retry_base: config.retry_base,
+            max_duration: MAX_DELIVERY_DURATION,
         };
         let flush_timeout = config.flush_timeout;
         let workers = config
@@ -138,39 +146,54 @@ async fn deliver_to_endpoint(
     endpoint_label: &str,
     prepared: &PreparedEvent,
 ) -> usize {
+    let deadline = tokio::time::Instant::now() + config.max_duration;
     let signature = endpoint
         .secret
         .as_deref()
-        .filter(|secret| !secret.is_empty())
         .map(|secret| signature(secret, &prepared.payload));
     for attempt in 0..=config.max_retries {
         let mut request = client
             .post(endpoint.url.as_str())
             .header("content-type", "application/json")
-            .header("x-cube-event", prepared.event.event.as_str())
+            .header("x-cube-event", prepared.event_name.as_str())
             .header("x-cube-timestamp", prepared.timestamp.as_str())
             .body(prepared.payload.clone());
         if let Some(signature) = &signature {
             request = request.header("x-cube-signature-256", signature);
         }
-        match request.send().await {
+        let response = match tokio::time::timeout_at(deadline, request.send()).await {
+            Err(_) => {
+                error!(url = %endpoint_label, event = %prepared.event_name, "webhook delivery exceeded total deadline");
+                return attempt + 1;
+            }
+            Ok(result) => result,
+        };
+        match response {
             Ok(response) if response.status().is_success() => return attempt + 1,
             Ok(response) if !should_retry_status(response.status()) => {
-                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event.event, "webhook delivery rejected without retry");
+                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event_name, "webhook delivery rejected without retry");
                 return attempt + 1;
             }
             Ok(response) => {
-                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event.event, attempt, "webhook delivery failed")
+                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event_name, attempt, "webhook delivery failed")
             }
             Err(error) => {
-                warn!(url = %endpoint_label, error = %error.without_url(), event = %prepared.event.event, attempt, "webhook delivery request failed")
+                warn!(url = %endpoint_label, error = %error.without_url(), event = %prepared.event_name, attempt, "webhook delivery request failed")
             }
         }
-        if attempt < config.max_retries {
-            tokio::time::sleep(retry_delay(config.retry_base, attempt)).await;
+        if attempt < config.max_retries
+            && tokio::time::timeout_at(
+                deadline,
+                tokio::time::sleep(retry_delay(config.retry_base, attempt)),
+            )
+            .await
+            .is_err()
+        {
+            error!(url = %endpoint_label, event = %prepared.event_name, "webhook delivery exceeded total deadline");
+            return attempt + 1;
         }
     }
-    error!(url = %endpoint_label, event = %prepared.event.event, "webhook delivery exhausted retries");
+    error!(url = %endpoint_label, event = %prepared.event_name, "webhook delivery exhausted retries");
     config.max_retries.saturating_add(1)
 }
 
@@ -222,19 +245,19 @@ impl Logger for HttpLogger {
         };
         let prepared = PreparedEvent {
             timestamp: event.timestamp.to_rfc3339(),
-            event,
+            event_name: event.event.clone(),
             payload,
         };
         for worker in self
             .workers
             .iter()
-            .filter(|worker| subscribes(&worker.endpoint, &prepared.event.event))
+            .filter(|worker| subscribes(&worker.endpoint, &prepared.event_name))
         {
             if let Err(error) = worker.tx.try_send(Message::Event(prepared.clone())) {
                 warn!(
                     error = %error,
                     url = %worker.label,
-                    event = %prepared.event.event,
+                    event = %prepared.event_name,
                     "webhook endpoint queue is full or stopped; dropping event"
                 );
             }
@@ -465,14 +488,6 @@ mod tests {
         for request in wildcard.requests.lock().unwrap().iter() {
             assert!(!request.headers.contains_key("x-cube-signature-256"));
         }
-
-        let empty_secret = MockServer::start(vec![]).await;
-        let logger = HttpLogger::new(config(vec![endpoint(&empty_secret.url, &[], Some(""))]));
-        logger.log(event("sandbox.created")).await;
-        logger.flush().await;
-        assert!(!empty_secret.requests.lock().unwrap()[0]
-            .headers
-            .contains_key("x-cube-signature-256"));
     }
 
     #[tokio::test]
@@ -544,7 +559,7 @@ mod tests {
         let payload = Bytes::from(serde_json::to_vec(&event).unwrap());
         let prepared = PreparedEvent {
             timestamp: event.timestamp.to_rfc3339(),
-            event,
+            event_name: event.event,
             payload,
         };
         let attempts = deliver_to_endpoint(
@@ -552,6 +567,7 @@ mod tests {
             DeliveryConfig {
                 max_retries: 2,
                 retry_base: Duration::ZERO,
+                max_duration: MAX_DELIVERY_DURATION,
             },
             &endpoint,
             &endpoint_label(&endpoint.url),
@@ -560,6 +576,35 @@ mod tests {
         .await;
 
         assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn caps_total_delivery_duration() {
+        let gate = Arc::new(Semaphore::new(0));
+        let server = MockServer::start_with_gate(vec![], Some(gate)).await;
+        let endpoint = endpoint(&server.url, &[], None);
+        let event = event("sandbox.created");
+        let payload = Bytes::from(serde_json::to_vec(&event).unwrap());
+        let prepared = PreparedEvent {
+            timestamp: event.timestamp.to_rfc3339(),
+            event_name: event.event,
+            payload,
+        };
+
+        let attempts = deliver_to_endpoint(
+            &reqwest::Client::new(),
+            DeliveryConfig {
+                max_retries: usize::MAX,
+                retry_base: Duration::ZERO,
+                max_duration: Duration::from_millis(20),
+            },
+            &endpoint,
+            &endpoint_label(&endpoint.url),
+            &prepared,
+        )
+        .await;
+
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]

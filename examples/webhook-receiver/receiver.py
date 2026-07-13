@@ -12,15 +12,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SECRET = os.environ.get("CUBE_WEBHOOK_SECRET", "")
 MAX_AGE_SECONDS = int(os.environ.get("CUBE_WEBHOOK_MAX_AGE_SECONDS", "300"))
 MAX_FUTURE_SKEW_SECONDS = 30
+MAX_BODY_BYTES = 1_048_576
+READ_TIMEOUT_SECONDS = 30
 
 
 class Receiver(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.request.settimeout(READ_TIMEOUT_SECONDS)
+
     def do_POST(self):
         if self.path != "/webhooks/cube":
             self.send_error(404, "not found")
             return
-        size = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(size)
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.send_error(400, "invalid Content-Length")
+            return
+        if size < 0:
+            self.send_error(400, "invalid Content-Length")
+            return
+        if size > MAX_BODY_BYTES:
+            self.send_error(413, "payload too large")
+            return
+        try:
+            body = self.rfile.read(size)
+        except TimeoutError:
+            self.send_error(408, "request body timeout")
+            return
+        if len(body) != size:
+            self.send_error(400, "incomplete request body")
+            return
         received = self.headers.get("X-Cube-Signature-256", "")
         if SECRET:
             expected = "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()

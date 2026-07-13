@@ -38,15 +38,13 @@ where
     D: Deserializer<'de>,
 {
     let secret = Option::<String>::deserialize(deserializer)?;
-    if secret
-        .as_ref()
-        .is_some_and(|value| !value.is_empty() && value.len() < 16)
-    {
-        return Err(D::Error::custom(
-            "webhook secret must be empty or at least 16 bytes",
-        ));
+    match secret {
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if value.len() < 16 => {
+            Err(D::Error::custom("webhook secret must be at least 16 bytes"))
+        }
+        other => Ok(other),
     }
-    Ok(secret)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -284,5 +282,8 @@ mod tests {
             r#"[{"url":"https://example.com/hook","secret":"short"}]"#
         )
         .is_err());
+        let endpoints =
+            parse_webhook_endpoints(r#"[{"url":"https://example.com/hook","secret":""}]"#).unwrap();
+        assert!(endpoints[0].secret.is_none());
     }
 }

@@ -6,6 +6,8 @@ This dependency-free Python receiver prints every verified CubeSandbox lifecycle
 export CUBE_WEBHOOK_SECRET='replace-with-a-random-shared-secret'
 # Optional replay window; defaults to 300 seconds.
 export CUBE_WEBHOOK_MAX_AGE_SECONDS=300
+# Optional listen port; defaults to 9010.
+export PORT=9010
 python3 receiver.py
 ```
 
@@ -30,5 +32,7 @@ Restart CubeAPI, then create, pause, resume, or delete a sandbox. The receiver p
 `X-Cube-Signature-256` is `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw request body. Receivers that do not support this verification header can omit `secret`.
 
 After verifying the signature, receivers that trigger operational actions should reject replayed events. This example requires `X-Cube-Timestamp` to match the signed body timestamp and accepts events for five minutes, with 30 seconds of future clock skew. Keep receiver clocks synchronized and adjust `CUBE_WEBHOOK_MAX_AGE_SECONDS` only when delivery retries require a larger window.
+
+The example limits request bodies to 1 MiB and aborts socket reads after 30 seconds.
 
 Generic alerting products may require a product-specific payload rather than the CubeSandbox event schema. For example, a WeCom bot expects a `msgtype` message and cannot be used as an endpoint directly. Put an adapter such as this receiver in front of those products and translate the verified event into their required payload.

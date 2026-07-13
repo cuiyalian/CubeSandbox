@@ -91,6 +91,8 @@ Each successful lifecycle operation adds an event to a bounded per-endpoint back
 
 Webhook endpoints are trusted operator configuration and may intentionally target private or loopback services. Do not expose `CUBE_API_WEBHOOK_ENDPOINTS` to untrusted users. Automatic HTTP redirects are disabled so a configured public endpoint cannot redirect delivery to an internal service.
 
+Each event delivery to an endpoint, including retries and backoff, is capped at 30 seconds. Calls to the logger's `flush()` method must not run concurrently with `log()` when strict flush ordering is required.
+
 The HTTP request body is the structured event JSON. It always includes `event`, `timestamp`, `level`, and event fields such as `sandbox_id`; `sandbox.created` also includes `template_id`. The following headers are supplied:
 
 | Header | Description |
