@@ -73,6 +73,7 @@ impl HttpLogger {
     pub fn new(config: HttpLoggerConfig) -> Self {
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("webhook HTTP client configuration is valid");
 
@@ -515,7 +516,7 @@ mod tests {
         let server = MockServer::start_with_gate(vec![], Some(gate)).await;
         let mut logger_config = config(vec![endpoint(&server.url, &[], None)]);
         logger_config.max_retries = 1;
-        logger_config.timeout = Duration::from_millis(20);
+        logger_config.timeout = Duration::from_millis(100);
         let logger = HttpLogger::new(logger_config);
 
         logger.log(event("sandbox.created")).await;
