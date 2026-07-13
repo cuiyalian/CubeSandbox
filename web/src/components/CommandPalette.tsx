@@ -10,7 +10,6 @@ import {
   Server,
   LayoutDashboard,
   Activity,
-  KeyRound,
   Settings,
   Plus,
 } from 'lucide-react';
@@ -56,7 +55,6 @@ export function CommandPalette() {
               <Item icon={<Package size={14} />} label={tNav('templates')} onSelect={() => go('/templates')} />
               <Item icon={<Server size={14} />} label={tNav('nodes')} onSelect={() => go('/nodes')} />
               <Item icon={<Activity size={14} />} label={tNav('observability')} onSelect={() => go('/observability')} />
-              <Item icon={<KeyRound size={14} />} label={tNav('apiKeys')} onSelect={() => go('/keys')} />
               <Item icon={<Settings size={14} />} label={tNav('settings')} onSelect={() => go('/settings')} />
             </Command.Group>
 
