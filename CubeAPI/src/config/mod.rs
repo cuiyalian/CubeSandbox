@@ -12,7 +12,7 @@ pub struct WebhookEndpointConfig {
     pub url: String,
     #[serde(default)]
     pub events: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_webhook_secret")]
     pub secret: Option<String>,
 }
 
@@ -31,6 +31,22 @@ where
         ));
     }
     Ok(value)
+}
+
+fn deserialize_webhook_secret<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let secret = Option::<String>::deserialize(deserializer)?;
+    if secret
+        .as_ref()
+        .is_some_and(|value| !value.is_empty() && value.len() < 16)
+    {
+        return Err(D::Error::custom(
+            "webhook secret must be empty or at least 16 bytes",
+        ));
+    }
+    Ok(secret)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -243,7 +259,7 @@ mod tests {
     fn parses_multiple_webhook_endpoints_and_optional_fields() {
         let endpoints = parse_webhook_endpoints(
             r#"[
-                {"url":"https://first.example/hooks","events":["sandbox.created"],"secret":"secret"},
+                {"url":"https://first.example/hooks","events":["sandbox.created"],"secret":"shared-secret-123"},
                 {"url":"https://second.example/hooks"}
             ]"#,
         )
@@ -251,7 +267,7 @@ mod tests {
 
         assert_eq!(endpoints.len(), 2);
         assert_eq!(endpoints[0].events, ["sandbox.created"]);
-        assert_eq!(endpoints[0].secret.as_deref(), Some("secret"));
+        assert_eq!(endpoints[0].secret.as_deref(), Some("shared-secret-123"));
         assert!(endpoints[1].events.is_empty());
         assert!(endpoints[1].secret.is_none());
     }
@@ -264,5 +280,9 @@ mod tests {
         assert!(
             parse_webhook_endpoints(r#"[{"url":"https://user:secret@example.com/hook"}]"#).is_err()
         );
+        assert!(parse_webhook_endpoints(
+            r#"[{"url":"https://example.com/hook","secret":"short"}]"#
+        )
+        .is_err());
     }
 }

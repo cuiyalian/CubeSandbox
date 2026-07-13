@@ -49,11 +49,12 @@ pub struct HttpLogger {
 #[derive(Clone)]
 struct EndpointWorker {
     endpoint: WebhookEndpointConfig,
+    label: String,
     tx: mpsc::Sender<Message>,
 }
 
 enum Message {
-    Event(LogEvent),
+    Event(PreparedEvent),
     Flush(oneshot::Sender<()>),
 }
 
@@ -63,10 +64,11 @@ struct DeliveryConfig {
     retry_base: Duration,
 }
 
-struct PreparedRequest {
+#[derive(Clone)]
+struct PreparedEvent {
+    event: LogEvent,
     payload: Bytes,
     timestamp: String,
-    signature: Option<String>,
 }
 
 impl HttpLogger {
@@ -89,32 +91,18 @@ impl HttpLogger {
                 let (tx, mut rx) = mpsc::channel(config.queue_capacity.max(1));
                 let client = client.clone();
                 let worker_endpoint = endpoint.clone();
+                let label = endpoint_label(&endpoint.url);
+                let worker_label = label.clone();
                 tokio::spawn(async move {
                     while let Some(message) = rx.recv().await {
                         match message {
                             Message::Event(event) => {
-                                let payload = match serde_json::to_vec(&event) {
-                                    Ok(payload) => Bytes::from(payload),
-                                    Err(error) => {
-                                        error!(error = %error, event = %event.event, "webhook payload serialization failed");
-                                        continue;
-                                    }
-                                };
-                                let request = PreparedRequest {
-                                    signature: worker_endpoint
-                                        .secret
-                                        .as_deref()
-                                        .filter(|secret| !secret.is_empty())
-                                        .map(|secret| signature(secret, &payload)),
-                                    timestamp: event.timestamp.to_rfc3339(),
-                                    payload,
-                                };
                                 deliver_to_endpoint(
                                     &client,
                                     delivery_config,
                                     &worker_endpoint,
+                                    &worker_label,
                                     &event,
-                                    &request,
                                 )
                                 .await;
                             }
@@ -124,7 +112,11 @@ impl HttpLogger {
                         }
                     }
                 });
-                EndpointWorker { endpoint, tx }
+                EndpointWorker {
+                    endpoint,
+                    label,
+                    tx,
+                }
             })
             .collect();
 
@@ -143,38 +135,42 @@ async fn deliver_to_endpoint(
     client: &reqwest::Client,
     config: DeliveryConfig,
     endpoint: &WebhookEndpointConfig,
-    event: &LogEvent,
-    prepared: &PreparedRequest,
+    endpoint_label: &str,
+    prepared: &PreparedEvent,
 ) -> usize {
-    let endpoint_label = endpoint_label(&endpoint.url);
+    let signature = endpoint
+        .secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+        .map(|secret| signature(secret, &prepared.payload));
     for attempt in 0..=config.max_retries {
         let mut request = client
             .post(endpoint.url.as_str())
             .header("content-type", "application/json")
-            .header("x-cube-event", event.event.as_str())
+            .header("x-cube-event", prepared.event.event.as_str())
             .header("x-cube-timestamp", prepared.timestamp.as_str())
             .body(prepared.payload.clone());
-        if let Some(signature) = &prepared.signature {
+        if let Some(signature) = &signature {
             request = request.header("x-cube-signature-256", signature);
         }
         match request.send().await {
             Ok(response) if response.status().is_success() => return attempt + 1,
             Ok(response) if !should_retry_status(response.status()) => {
-                warn!(url = %endpoint_label, status = %response.status(), event = %event.event, "webhook delivery rejected without retry");
+                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event.event, "webhook delivery rejected without retry");
                 return attempt + 1;
             }
             Ok(response) => {
-                warn!(url = %endpoint_label, status = %response.status(), event = %event.event, attempt, "webhook delivery failed")
+                warn!(url = %endpoint_label, status = %response.status(), event = %prepared.event.event, attempt, "webhook delivery failed")
             }
             Err(error) => {
-                warn!(url = %endpoint_label, error = %error.without_url(), event = %event.event, attempt, "webhook delivery request failed")
+                warn!(url = %endpoint_label, error = %error.without_url(), event = %prepared.event.event, attempt, "webhook delivery request failed")
             }
         }
         if attempt < config.max_retries {
             tokio::time::sleep(retry_delay(config.retry_base, attempt)).await;
         }
     }
-    error!(url = %endpoint_label, event = %event.event, "webhook delivery exhausted retries");
+    error!(url = %endpoint_label, event = %prepared.event.event, "webhook delivery exhausted retries");
     config.max_retries.saturating_add(1)
 }
 
@@ -217,16 +213,28 @@ fn signature(secret: &str, payload: &[u8]) -> String {
 #[async_trait]
 impl Logger for HttpLogger {
     async fn log(&self, event: LogEvent) {
+        let payload = match serde_json::to_vec(&event) {
+            Ok(payload) => Bytes::from(payload),
+            Err(error) => {
+                error!(error = %error, event = %event.event, "webhook payload serialization failed");
+                return;
+            }
+        };
+        let prepared = PreparedEvent {
+            timestamp: event.timestamp.to_rfc3339(),
+            event,
+            payload,
+        };
         for worker in self
             .workers
             .iter()
-            .filter(|worker| subscribes(&worker.endpoint, &event.event))
+            .filter(|worker| subscribes(&worker.endpoint, &prepared.event.event))
         {
-            if let Err(error) = worker.tx.try_send(Message::Event(event.clone())) {
+            if let Err(error) = worker.tx.try_send(Message::Event(prepared.clone())) {
                 warn!(
                     error = %error,
-                    url = %endpoint_label(&worker.endpoint.url),
-                    event = %event.event,
+                    url = %worker.label,
+                    event = %prepared.event.event,
                     "webhook endpoint queue is full or stopped; dropping event"
                 );
             }
@@ -534,9 +542,9 @@ mod tests {
         let endpoint = endpoint(&url, &[], None);
         let event = event("sandbox.created");
         let payload = Bytes::from(serde_json::to_vec(&event).unwrap());
-        let prepared = PreparedRequest {
-            signature: None,
+        let prepared = PreparedEvent {
             timestamp: event.timestamp.to_rfc3339(),
+            event,
             payload,
         };
         let attempts = deliver_to_endpoint(
@@ -546,7 +554,7 @@ mod tests {
                 retry_base: Duration::ZERO,
             },
             &endpoint,
-            &event,
+            &endpoint_label(&endpoint.url),
             &prepared,
         )
         .await;
