@@ -9,15 +9,16 @@ source "${SCRIPT_DIR}/common.sh"
 
 require_cmd docker
 
-CUBE_EXTERNAL_REDIS_HOST="${CUBE_EXTERNAL_REDIS_HOST:-}"
-CUBE_EXTERNAL_REDIS_PORT="${CUBE_EXTERNAL_REDIS_PORT:-6379}"
-CUBE_EXTERNAL_REDIS_PASSWORD="${CUBE_EXTERNAL_REDIS_PASSWORD:-ceuhvu123}"
-
-# Point cube-proxy at the external Redis (up-cube-proxy.sh reads these).
-if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
-  export CUBE_PROXY_REDIS_IP="${CUBE_EXTERNAL_REDIS_HOST}"
-  export CUBE_PROXY_REDIS_PORT="${CUBE_EXTERNAL_REDIS_PORT}"
-  export CUBE_PROXY_REDIS_PASSWORD="${CUBE_EXTERNAL_REDIS_PASSWORD}"
+# Point cube-proxy at the external Redis (up-cube-proxy.sh reads these). common.sh
+# has already folded any legacy CUBE_EXTERNAL_* onto the CUBE_SANDBOX_* names.
+# Not redundant with the persisted CUBE_PROXY_REDIS_* in .one-click.env: on an
+# ad-hoc invocation without those persisted keys, up-cube-proxy.sh defaults
+# CUBE_PROXY_REDIS_IP to 127.0.0.1 (NOT CUBE_SANDBOX_REDIS_HOST), so this export
+# is what steers cube-proxy to the external Redis in that path.
+if redis_is_external; then
+  export CUBE_PROXY_REDIS_IP="${CUBE_SANDBOX_REDIS_HOST}"
+  export CUBE_PROXY_REDIS_PORT="${CUBE_SANDBOX_REDIS_PORT:-6379}"
+  export CUBE_PROXY_REDIS_PASSWORD="${CUBE_SANDBOX_REDIS_PASSWORD:-ceuhvu123}"
 fi
 
 "${SCRIPT_DIR}/up-support.sh"
