@@ -464,7 +464,7 @@ pub async fn create_agent_instance(
         .sandboxes
         .create_sandbox(NewSandbox {
             template_id: template_id.clone(),
-            timeout,
+            timeout: Some(timeout),
             lifecycle: None,
             secure: None,
             allow_internet_access: Some(true),
@@ -724,8 +724,6 @@ fn openclaw_model_suffix(model: &str) -> &str {
 /// reason about prefixes, providers, or credential modes.
 #[derive(Debug, Clone)]
 struct LlmRuntimePlan {
-    /// Original model string as stored/displayed (e.g. `deepseek/deepseek-v4-flash`).
-    public_model: String,
     /// Bare model id sent upstream as the request body `model` field.
     upstream_model_id: String,
     /// Provider literal from settings (e.g. `deepseek`, `openai-compatible`).
@@ -762,7 +760,6 @@ impl LlmRuntimePlan {
             openclaw_primary,
             openclaw_api_key: llm.openclaw_api_key().to_string(),
             credential_mode: llm.credential_mode.clone(),
-            public_model,
         }
     }
 }
@@ -2229,7 +2226,7 @@ pub async fn clone_agent_instance(
         .sandboxes
         .create_sandbox(NewSandbox {
             template_id: snapshot_id.clone(),
-            timeout,
+            timeout: Some(timeout),
             lifecycle: None,
             secure: None,
             allow_internet_access: Some(true),
@@ -2935,7 +2932,7 @@ pub async fn resume_agent_openclaw(
     state
         .services
         .sandboxes
-        .connect_sandbox(&record.sandbox_id, timeout)
+        .connect_sandbox(&record.sandbox_id, Some(timeout))
         .await?;
     let store = state.agenthub_store.as_ref().ok_or_else(|| {
         AppError::BadRequest("AgentHub database persistence is not configured".to_string())
@@ -4041,7 +4038,6 @@ mod tests {
         );
         assert_eq!(plan.upstream_model_id, "deepseek-v4-flash");
         assert_eq!(plan.openclaw_primary, "openai-compatible/deepseek-v4-flash");
-        assert_eq!(plan.public_model, "deepseek/deepseek-v4-flash");
     }
 
     #[test]

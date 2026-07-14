@@ -26,6 +26,7 @@ const RET_CODE_OK: i32 = 0;
 const RET_CODE_HTTP_OK: i32 = 200;
 const RET_CODE_NOT_FOUND: i32 = 130404;
 const RET_CODE_CONFLICT: i32 = 130409;
+const RET_CODE_MASTER_INTERNAL: i32 = 130593;
 const HOSTDIR_MOUNT_KEY: &str = "host-mount";
 const ENV_VAR_NAME_MAX_LEN: usize = 256;
 const ENV_VAR_VALUE_MAX_LEN: usize = 4096;
@@ -117,11 +118,13 @@ impl SandboxService {
             .and_then(|s| s.started_at.as_ref().cloned())
             .or(d.started_at)
             .unwrap_or_else(chrono::Utc::now);
+        // Leave end_at as None for never-timeout sandboxes (CubeMaster returns
+        // no end instant) instead of collapsing it onto started_at, which
+        // would read as "already expired".
         let end_at = summary
             .as_ref()
             .and_then(|s| s.end_at.as_ref().cloned())
-            .or(d.end_at)
-            .unwrap_or(started_at);
+            .or(d.end_at);
 
         let envd_version = envd_version_from_annotations(&d.annotations);
         Ok(SandboxDetail {
@@ -196,7 +199,10 @@ impl SandboxService {
         let req = CreateSandboxRequest {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
-            timeout: Some(timeout),
+            // Pass the client's timeout through as-is: None → field omitted so
+            // CubeMaster applies its server default; Some(0) → immediate
+            // timeout; Some(n) → explicit TTL. No SDK/API-side default fill.
+            timeout,
             annotations,
             labels,
             create_time_env_vars: env_vars,
@@ -238,11 +244,24 @@ impl SandboxService {
             annotations: None,
         };
 
-        let resp = self
-            .cubemaster
-            .delete_sandbox(&req)
-            .await
-            .map_err(internal_error)?;
+        let resp = match self.cubemaster.delete_sandbox(&req).await {
+            Ok(resp) => resp,
+            Err(
+                e @ CubeMasterError::Api {
+                    ret_code: RET_CODE_MASTER_INTERNAL,
+                    ..
+                },
+            ) => match self.fetch_sandbox_detail(sandbox_id).await {
+                Ok(detail) if detail.status == SandboxStatus::Paused => {
+                    return Err(AppError::Conflict(format!(
+                        "sandbox {} is paused; resume it before deleting",
+                        sandbox_id
+                    )));
+                }
+                _ => return Err(internal_error(e)),
+            },
+            Err(e) => return Err(sandbox_not_found_or_internal(e, sandbox_id)),
+        };
 
         resp.ret
             .into_result()
@@ -266,10 +285,14 @@ impl SandboxService {
         )
     }
 
-    pub async fn resume_sandbox(&self, sandbox_id: &str, timeout: i32) -> AppResult<Sandbox> {
+    pub async fn resume_sandbox(
+        &self,
+        sandbox_id: &str,
+        timeout: Option<i32>,
+    ) -> AppResult<Sandbox> {
         let resp = self
             .cubemaster
-            .update_sandbox(&self.build_update_request(sandbox_id, "resume", Some(timeout)))
+            .update_sandbox(&self.build_update_request(sandbox_id, "resume", timeout))
             .await
             .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
@@ -295,13 +318,17 @@ impl SandboxService {
         ))
     }
 
-    pub async fn connect_sandbox(&self, sandbox_id: &str, timeout: i32) -> AppResult<Sandbox> {
+    pub async fn connect_sandbox(
+        &self,
+        sandbox_id: &str,
+        timeout: Option<i32>,
+    ) -> AppResult<Sandbox> {
         let mut d = self.fetch_sandbox_detail(sandbox_id).await?;
 
         if d.status == SandboxStatus::Paused {
             let resp = self
                 .cubemaster
-                .update_sandbox(&self.build_update_request(sandbox_id, "resume", Some(timeout)))
+                .update_sandbox(&self.build_update_request(sandbox_id, "resume", timeout))
                 .await
                 .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
@@ -714,7 +741,7 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         sandbox_id: s.sandbox_id,
         client_id: s.host_id,
         started_at,
-        end_at: s.end_at.unwrap_or(now),
+        end_at: s.end_at,
         cpu_count: s.cpu_count,
         memory_mb: s.memory_mb,
         disk_size_mb: Some(0),
@@ -874,15 +901,21 @@ mod tests {
 
     use super::{
         build_cube_network_config, filter_by_metadata, from_cubemaster_info, SandboxService,
+        RET_CODE_NOT_FOUND,
     };
     use crate::cubemaster::{
         CreateSandboxRequest, CubeMasterClient, ListSandboxResponse, SandboxInfo,
+        SandboxUpdateRequest,
     };
     use crate::models::{
         EgressRule, EgressRuleAction, EgressRuleInject, EgressRuleMatch, NewSandbox,
         SandboxNetworkConfig, SandboxState,
     };
-    use axum::{extract::State, routing::post, Json, Router};
+    use axum::{
+        extract::State,
+        routing::{delete, get, post},
+        Json, Router,
+    };
     use serde_json::Value;
     use tokio::sync::Mutex;
 
@@ -1162,6 +1195,88 @@ mod tests {
         );
     }
 
+    fn empty_create_request() -> CreateSandboxRequest {
+        CreateSandboxRequest {
+            request_id: "req-1".to_string(),
+            instance_type: "cubebox".to_string(),
+            timeout: None,
+            annotations: HashMap::new(),
+            labels: None,
+            create_time_env_vars: None,
+            distribution_scope: None,
+            volumes: None,
+            containers: vec![],
+            exposed_ports: vec![],
+            network_type: None,
+            cube_network_config: None,
+            auto_pause: false,
+            auto_resume: false,
+        }
+    }
+
+    /// CubeMaster applies its server default only when the timeout key is
+    /// absent. Lock down the three-value wire shape (omit / 0 / negative / positive).
+    #[test]
+    fn create_sandbox_request_timeout_wire_shape() {
+        let mut req = empty_create_request();
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("timeout").is_none(),
+            "timeout=None should be omitted, got: {json}"
+        );
+
+        for (value, label) in [(0, "zero"), (-1, "never"), (45, "positive")] {
+            req.timeout = Some(value);
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                json.get("timeout"),
+                Some(&serde_json::Value::from(value)),
+                "timeout={label} should be forwarded as-is, got: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_sandbox_timeout_defaults_to_none_when_omitted() {
+        let req: NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl",
+        }))
+        .unwrap();
+        assert_eq!(req.timeout, None);
+    }
+
+    #[test]
+    fn sandbox_update_request_timeout_wire_shape() {
+        let req = SandboxUpdateRequest {
+            request_id: "req-1".to_string(),
+            sandbox_id: "sb-1".to_string(),
+            instance_type: "cubebox".to_string(),
+            action: "resume".to_string(),
+            timeout: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("timeout").is_none(),
+            "resume/connect with timeout=None should omit field, got: {json}"
+        );
+
+        for (value, label) in [(0, "zero"), (-1, "never"), (120, "positive")] {
+            let req = SandboxUpdateRequest {
+                request_id: "req-1".to_string(),
+                sandbox_id: "sb-1".to_string(),
+                instance_type: "cubebox".to_string(),
+                action: "resume".to_string(),
+                timeout: Some(value),
+            };
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                json.get("timeout"),
+                Some(&serde_json::Value::from(value)),
+                "update timeout={label} should be forwarded as-is, got: {json}"
+            );
+        }
+    }
+
     /// The inbound API mirrors the e2b `lifecycle` object (camelCase nested
     /// struct). CubeAPI then translates it to the two CubeMaster-side bools
     /// when constructing the create-sandbox RPC. Verify the translation
@@ -1287,7 +1402,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
-                timeout: 15,
+                timeout: Some(15),
                 lifecycle: None,
                 secure: None,
                 allow_internet_access: None,
@@ -1362,7 +1477,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
-                timeout: 15,
+                timeout: Some(15),
                 lifecycle: None,
                 secure: None,
                 allow_internet_access: None,
@@ -1387,6 +1502,107 @@ mod tests {
             create_body.get("create_time_env_vars").is_none(),
             "create_time_env_vars should be omitted when caller did not provide envs"
         );
+    }
+
+    #[tokio::test]
+    async fn kill_sandbox_maps_cubemaster_not_found_to_app_not_found() {
+        async fn delete_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-delete",
+                "ret": { "ret_code": RET_CODE_NOT_FOUND, "ret_msg": "no such sandbox" },
+                "sandbox_id": "sandbox-missing"
+            }))
+        }
+
+        async fn spawn_server(app: Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let addr = listener.local_addr().expect("listener addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("server should run");
+            });
+            format!("http://{}", addr)
+        }
+
+        let cubemaster_url =
+            spawn_server(Router::new().route("/cube/sandbox", delete(delete_handler))).await;
+        let service = SandboxService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+
+        let err = service
+            .kill_sandbox("sandbox-missing")
+            .await
+            .expect_err("missing sandbox delete should return not found");
+
+        match err {
+            crate::error::AppError::NotFound(msg) => {
+                assert_eq!(msg, "sandbox sandbox-missing not found");
+            }
+            other => panic!("expected not found error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_sandbox_returns_conflict_for_paused_delete_state_error() {
+        async fn delete_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-delete",
+                "sandbox_id": "sb-paused",
+                "ret": {
+                    "ret_code": super::RET_CODE_MASTER_INTERNAL,
+                    "ret_msg": "backend delete failed"
+                }
+            }))
+        }
+
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-paused",
+                    "host_id": "host-1",
+                    "status": 5,
+                    "template_id": "tpl-1"
+                }]
+            }))
+        }
+
+        async fn spawn_server(app: Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let addr = listener.local_addr().expect("listener addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("server should run");
+            });
+            format!("http://{}", addr)
+        }
+
+        let cubemaster_url = spawn_server(
+            Router::new()
+                .route("/cube/sandbox", delete(delete_handler))
+                .route("/cube/sandbox/info", get(info_handler)),
+        )
+        .await;
+
+        let service = SandboxService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+
+        let err = service
+            .kill_sandbox("sb-paused")
+            .await
+            .expect_err("paused-state delete should return a conflict");
+
+        assert!(matches!(err, crate::error::AppError::Conflict(_)));
+        assert!(err.to_string().contains("resume it before deleting"));
     }
 
     #[test]
