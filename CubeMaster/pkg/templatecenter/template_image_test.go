@@ -6,6 +6,8 @@ package templatecenter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -926,6 +928,134 @@ func TestValidateReusableRootfsArtifactHandlesMissingRecord(t *testing.T) {
 	}
 }
 
+func TestValidateReusableRootfsArtifactFileAcceptsMatchingFile(t *testing.T) {
+	data := []byte("artifact-data")
+	path, shaValue := writeRootfsArtifactTestFile(t, data)
+
+	err := validateReusableRootfsArtifactFile(&models.RootfsArtifact{
+		ArtifactID:    "rfs-1",
+		Ext4Path:      path,
+		Ext4SHA256:    "sha256:" + shaValue,
+		Ext4SizeBytes: int64(len(data)),
+	})
+	if err != nil {
+		t.Fatalf("validateReusableRootfsArtifactFile failed: %v", err)
+	}
+}
+
+func TestValidateReusableRootfsArtifactFileRejectsMissingFile(t *testing.T) {
+	err := validateReusableRootfsArtifactFile(&models.RootfsArtifact{
+		ArtifactID:    "rfs-1",
+		Ext4Path:      filepath.Join(t.TempDir(), "missing.ext4"),
+		Ext4SHA256:    strings.Repeat("a", 64),
+		Ext4SizeBytes: 1024,
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("expected missing file error, got %v", err)
+	}
+}
+
+func TestValidateReusableRootfsArtifactFileRejectsSizeMismatch(t *testing.T) {
+	path, shaValue := writeRootfsArtifactTestFile(t, []byte("artifact-data"))
+
+	err := validateReusableRootfsArtifactFile(&models.RootfsArtifact{
+		ArtifactID:    "rfs-1",
+		Ext4Path:      path,
+		Ext4SHA256:    shaValue,
+		Ext4SizeBytes: 1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("expected size mismatch error, got %v", err)
+	}
+}
+
+func TestValidateReusableRootfsArtifactFileRejectsSHA256Mismatch(t *testing.T) {
+	path, _ := writeRootfsArtifactTestFile(t, []byte("artifact-data"))
+
+	err := validateReusableRootfsArtifactFile(&models.RootfsArtifact{
+		ArtifactID:    "rfs-1",
+		Ext4Path:      path,
+		Ext4SHA256:    strings.Repeat("b", 64),
+		Ext4SizeBytes: int64(len("artifact-data")),
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got %v", err)
+	}
+}
+
+func TestEnsureRootfsArtifactRebuildsMissingReadyArtifact(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	source := &image.PreparedSource{
+		Digest:     "sha256:digest",
+		ConfigJSON: `{}`,
+	}
+	req := &types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		TemplateID:        "tpl-1",
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "20Gi",
+		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
+	}
+	stale := &models.RootfsArtifact{
+		ArtifactID:              "rfs-stale",
+		TemplateSpecFingerprint: "fingerprint-1",
+		Status:                  ArtifactStatusReady,
+		GeneratedRequestJSON:    `{"annotations":{"cube.master.template.id":"tpl-old"}}`,
+		Ext4Path:                filepath.Join(t.TempDir(), "missing.ext4"),
+		Ext4SHA256:              strings.Repeat("a", 64),
+		Ext4SizeBytes:           1024,
+	}
+	rebuiltReq := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{constants.CubeAnnotationAppSnapshotTemplateID: "tpl-1"},
+	}
+
+	patches.ApplyFunc(loadCubeEgressCA, func(ctx context.Context, withCubeCA bool) ([]byte, string, error) {
+		return nil, "", nil
+	})
+	patches.ApplyFunc(buildTemplateSpecFingerprintWithCA, func(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint string) string {
+		return "fingerprint-1"
+	})
+	patches.ApplyFunc(buildArtifactID, func(fingerprint string) string {
+		return "rfs-stale"
+	})
+	patches.ApplyFunc(findReusableRootfsArtifact, func(ctx context.Context, fingerprint, artifactID string) (*models.RootfsArtifact, bool, error) {
+		return stale, false, nil
+	})
+	patches.ApplyFunc(claimRootfsArtifactForBuild, func(ctx context.Context, artifactID, fingerprint string, req *types.CreateTemplateFromImageReq, sourceDigest string) (*models.RootfsArtifact, error) {
+		if artifactID != stale.ArtifactID {
+			t.Fatalf("artifactID=%q, want %q", artifactID, stale.ArtifactID)
+		}
+		claimed := *stale
+		claimed.Status = ArtifactStatusBuilding
+		return &claimed, nil
+	})
+
+	buildCalled := false
+	patches.ApplyFunc(buildRootfsArtifact, func(ctx context.Context, record *models.RootfsArtifact, req *types.CreateTemplateFromImageReq, source *image.PreparedSource, downloadBaseURL string, caPEM []byte, caFingerprint string) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, error) {
+		buildCalled = true
+		rebuilt := *record
+		rebuilt.Status = ArtifactStatusReady
+		rebuilt.Ext4Path = "/data/CubeMaster/storage/rfs-stale/rfs-stale.ext4"
+		return &rebuilt, rebuiltReq, nil
+	})
+
+	gotArtifact, gotReq, builtFresh, err := ensureRootfsArtifact(context.Background(), req, source, "http://master.example")
+	if err != nil {
+		t.Fatalf("ensureRootfsArtifact failed: %v", err)
+	}
+	if !buildCalled || !builtFresh {
+		t.Fatalf("expected missing reusable artifact to trigger rebuild, buildCalled=%v builtFresh=%v", buildCalled, builtFresh)
+	}
+	if gotArtifact == nil || gotArtifact.Ext4Path == stale.Ext4Path {
+		t.Fatalf("expected rebuilt artifact, got %#v", gotArtifact)
+	}
+	if gotReq != rebuiltReq {
+		t.Fatalf("expected rebuilt request, got %#v", gotReq)
+	}
+}
+
 func TestRootfsArtifactSoftDeleted(t *testing.T) {
 	if rootfsArtifactSoftDeleted(nil) {
 		t.Fatal("nil record should not be treated as deleted")
@@ -938,6 +1068,16 @@ func TestRootfsArtifactSoftDeleted(t *testing.T) {
 	if !rootfsArtifactSoftDeleted(record) {
 		t.Fatal("soft-deleted record should be detected")
 	}
+}
+
+func writeRootfsArtifactTestFile(t *testing.T, data []byte) (string, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "artifact.ext4")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	return path, hex.EncodeToString(sum[:])
 }
 
 func TestManagedArtifactDirRecognizesWorkAndStoreRoots(t *testing.T) {
