@@ -14,12 +14,12 @@ use crate::{
     models::{
         ApiError, ClusterOverview, ComponentMatrixRowView, ComponentVersionGroupView,
         ComponentVersionView, ControlPlaneVersionView, CreateTemplateRequest,
-        NodeComponentEntryView, NodeConditionView, NodeResourcesView, NodeVersionRowView,
-        NodeView, RebuildTemplateRequest, ResumedSandbox, Sandbox, SandboxDetail, SandboxLogEntry,
+        NodeComponentEntryView, NodeConditionView, NodeResourcesView, NodeVersionRowView, NodeView,
+        RebuildTemplateRequest, ResumedSandbox, Sandbox, SandboxDetail, SandboxLogEntry,
         SandboxLogsV2Response, SandboxState, SandboxVolumeMount, TemplateAliasLookupResponse,
         TemplateBuildJob, TemplateBuildStatus, TemplateCompatAdoptResponseView,
-        TemplateCompatMatrixView, TemplateCompatRowView, TemplateCompatSummaryView,
-        TemplateDetail, TemplateNodeCompatView, TemplateSummary, VersionMatrixView,
+        TemplateCompatMatrixView, TemplateCompatRowView, TemplateCompatSummaryView, TemplateDetail,
+        TemplateNodeCompatView, TemplateSummary, VersionMatrixView,
     },
 };
 
