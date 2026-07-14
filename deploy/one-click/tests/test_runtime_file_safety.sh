@@ -63,6 +63,7 @@ run_cube_proxy_postcheck_case() {
   local env_content="$1"
   local listen_port="$2"
   local expected_port="$3"
+  local admin_port="${4:-8082}"
   local case_dir="${TMP_DIR}/cube-proxy-postcheck-${expected_port}"
   local env_file="${case_dir}/.one-click.env"
   local stub_dir="${case_dir}/bin"
@@ -70,10 +71,14 @@ run_cube_proxy_postcheck_case() {
 
   mkdir -p "${stub_dir}"
   printf '%s\n' "${env_content}" > "${env_file}"
+  # The postcheck now probes two ports (the HTTP listener and the admin port),
+  # so the ss stub must model both. Append (not overwrite) each invocation's
+  # args and advertise both listeners so every `wait_for_tcp_port` sees a match.
   cat > "${stub_dir}/ss" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' "$*" > "${SS_ARGS_LOG}"
+printf '%s\n' "$*" >> "${SS_ARGS_LOG}"
 printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\n' "${SS_LISTEN_PORT}"
+printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\n' "${SS_ADMIN_PORT}"
 SH
   chmod +x "${stub_dir}/ss"
 
@@ -81,9 +86,11 @@ SH
     ONE_CLICK_RUNTIME_ENV_FILE="${env_file}" \
     SS_ARGS_LOG="${ss_log}" \
     SS_LISTEN_PORT="${listen_port}" \
+    SS_ADMIN_PORT="${admin_port}" \
     bash "${ONE_CLICK_DIR}/scripts/systemd/cube-proxy-postcheck.sh" >/dev/null
 
   assert_contains "${ss_log}" "sport = :${expected_port}"
+  assert_contains "${ss_log}" "sport = :${admin_port}"
 }
 
 test_render_template_replaces_empty_directory() {

@@ -129,7 +129,25 @@ unit_is_active() {
 
 check_unit_active() {
   local unit="$1"
-  wait_until "expected systemd unit not active: ${unit}" unit_is_active "${unit}"
+  # Not delegated to wait_until: cube-sandbox-*.target pulls its members in via
+  # Wants=, so a failed unit (e.g. cube-proxy losing a port race) does NOT make
+  # `systemctl enable --now <target>` return non-zero. This readiness gate is
+  # the exit-code-independent place that catches it, so on the deadline we dump
+  # the unit's status and journal -- otherwise the actionable root cause (like a
+  # port already in use) stays buried in the service journal and the operator
+  # only sees a generic "unit not active".
+  while :; do
+    if unit_is_active "${unit}"; then
+      return 0
+    fi
+    if (( $(date +%s) >= QUICKCHECK_DEADLINE )); then
+      log "systemd unit '${unit}' is not active; recent status and journal follow:"
+      systemctl status --no-pager --lines=0 "${unit}" >&2 || true
+      journalctl --no-pager -u "${unit}" -n 40 >&2 || true
+      die "expected systemd unit not active: ${unit} (not ready within ${QUICKCHECK_READY_TIMEOUT}s; see status/journal above)"
+    fi
+    sleep "${QUICKCHECK_READY_INTERVAL}" || true
+  done
 }
 
 http_ok() {
