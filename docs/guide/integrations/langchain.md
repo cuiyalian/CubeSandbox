@@ -136,21 +136,18 @@ pip install -r requirements.txt
 The agent is unchanged; only the tool body swaps from a local REPL to a Cube Sandbox.
 
 ```python
-# langchain_agent_demo.py (excerpt)
+# langchain_agent_demo.py (excerpt — env validation and tool definition)
 import os
 from dotenv import load_dotenv
-import e2b.envd.rpc as _e2b_rpc
 
-# Cube's envd serves only the "root" user. The E2B SDK defaults to "user",
-# so configure the RPC layer to target root for all filesystem operations.
-_e2b_rpc.default_username = "root"
+load_dotenv()
+# After load_dotenv, the script validates CUBE_TEMPLATE_ID, E2B_API_KEY,
+# and the LLM API key, then:
+import e2b.envd.rpc as _e2b_rpc
+_e2b_rpc.default_username = "root"   # Cube's envd serves only root
 
 from e2b import Sandbox                       # E2B-compatible; talks to CubeAPI
 from langchain_core.tools import tool
-
-load_dotenv()
-# After load_dotenv, the script validates CUBE_TEMPLATE_ID and LLM_API_KEY
-# are set, then proceeds with the tool below.
 
 
 @tool
@@ -198,7 +195,8 @@ agent = create_react_agent(llm, [run_python])
 
 result = agent.invoke({
     "messages": [HumanMessage(
-        content="Load sales.csv, compute total revenue per month, and plot a line chart."
+        content="Load sales.csv from /workspace, compute total revenue per month, "
+                 "and plot a line chart saved to /workspace/revenue.png."
     )]
 })
 print(result["messages"][-1].content)

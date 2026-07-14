@@ -31,10 +31,18 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ---------------------------------------------------------------------------
+# CUBE_SSL_CERT_FILE → SSL_CERT_FILE (for HTTPS CubeAPI deployments)
+# ---------------------------------------------------------------------------
+_cube_ssl = os.environ.get("CUBE_SSL_CERT_FILE")
+if _cube_ssl and os.path.isfile(_cube_ssl):
+    os.environ["SSL_CERT_FILE"] = _cube_ssl
+
+# ---------------------------------------------------------------------------
 # Environment variable validation — fail fast with clear messages
 # ---------------------------------------------------------------------------
 _REQUIRED_ENV = {
     "CUBE_TEMPLATE_ID": "set CUBE_TEMPLATE_ID=<template-id> in .env",
+    "E2B_API_KEY": "set E2B_API_KEY=<any-non-empty-string> in .env",
 }
 _UNSET = []
 for var, hint in _REQUIRED_ENV.items():
@@ -111,6 +119,8 @@ def build_agent():
         model=os.getenv("CHAT_MODEL", "deepseek-v3"),
         api_key=_api_key,
         base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
+        timeout=60,
+        max_retries=2,
         temperature=0,
     )
     return create_react_agent(llm, [run_python])

@@ -132,20 +132,18 @@ pip install -r requirements.txt
 Agent 本身不变，只是工具体从本地 REPL 换成 Cube 沙箱。
 
 ```python
-# langchain_agent_demo.py（节选）
+# langchain_agent_demo.py（节选——环境变量校验与工具定义）
 import os
 from dotenv import load_dotenv
-import e2b.envd.rpc as _e2b_rpc
 
-# Cube 的 envd 只服务 "root" 用户；E2B SDK 默认用 "user"。
-# 配置 RPC 层使其对所有文件系统操作指向 root。
-_e2b_rpc.default_username = "root"
+load_dotenv()
+# load_dotenv 后，脚本会校验 CUBE_TEMPLATE_ID、E2B_API_KEY、LLM API key，
+# 然后：
+import e2b.envd.rpc as _e2b_rpc
+_e2b_rpc.default_username = "root"   # Cube 的 envd 只服务 root
 
 from e2b import Sandbox                       # E2B 兼容；连接 CubeAPI
 from langchain_core.tools import tool
-
-load_dotenv()
-# load_dotenv 后，脚本会校验 CUBE_TEMPLATE_ID 和 LLM_API_KEY 是否已设置。
 
 
 @tool
@@ -160,14 +158,14 @@ def run_python(code: str) -> str:
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
-        out_list: list[str] = []
+        out: list[str] = []
         if res.stdout:
-            out_list.append(res.stdout)
+            out.append(res.stdout)
         if res.stderr:
-            out_list.append("stderr:\n" + res.stderr)
-        if not out_list:
-            out_list.append(f"(exit code {res.exit_code})" if res.exit_code != 0 else "(无输出)")
-        return "\n".join(out_list)
+            out.append("stderr:\n" + res.stderr)
+        if not out:
+            out.append(f"(exit code {res.exit_code})" if res.exit_code != 0 else "(无输出)")
+        return "\n".join(out)
     finally:
         if sandbox is not None:
             try:
@@ -193,7 +191,7 @@ agent = create_react_agent(llm, [run_python])
 
 result = agent.invoke({
     "messages": [HumanMessage(
-        content="读取 sales.csv，按月计算总营收，并画出折线图。"
+        content="从 /workspace 读取 sales.csv，按月计算总营收，并画出折线图保存到 /workspace/revenue.png。"
     )]
 })
 print(result["messages"][-1].content)
