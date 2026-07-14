@@ -53,6 +53,13 @@ if not _api_key:
     )
     sys.exit(1)
 
+import e2b.envd.rpc as _e2b_rpc
+
+# Cube's envd serves only the "root" user. The E2B SDK defaults to "user",
+# so configure the RPC layer to target root for all filesystem operations.
+# This must happen before any Filesystem is constructed.
+_e2b_rpc.default_username = "root"
+
 from e2b import Sandbox  # E2B-compatible; talks to CubeAPI via E2B_API_URL
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
@@ -75,7 +82,7 @@ def run_python(code: str) -> str:
         sandbox = Sandbox.create(
             template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
         )
-        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
+        sandbox.files.write("/workspace/_agent_code.py", code)
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )

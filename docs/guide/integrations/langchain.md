@@ -139,12 +139,18 @@ The agent is unchanged; only the tool body swaps from a local REPL to a Cube San
 # langchain_agent_demo.py (excerpt)
 import os
 from dotenv import load_dotenv
+import e2b.envd.rpc as _e2b_rpc
+
+# Cube's envd serves only the "root" user. The E2B SDK defaults to "user",
+# so configure the RPC layer to target root for all filesystem operations.
+_e2b_rpc.default_username = "root"
+
 from e2b import Sandbox                       # E2B-compatible; talks to CubeAPI
 from langchain_core.tools import tool
 
 load_dotenv()
 # After load_dotenv, the script validates CUBE_TEMPLATE_ID and LLM_API_KEY
-# are set, then proceeds with an explicit user="root" on every Sandbox call.
+# are set, then proceeds with the tool below.
 
 
 @tool
@@ -155,7 +161,7 @@ def run_python(code: str) -> str:
         sandbox = Sandbox.create(
             template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
         )
-        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
+        sandbox.files.write("/workspace/_agent_code.py", code)
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
@@ -237,8 +243,10 @@ Replace `PythonREPLTool` with the `run_python` Cube tool above to get isolation 
 
 ## Caveats
 
-- **envd user.** Cube's envd serves only `root`; the E2B SDK defaults to `user`, so pass
-  `user="root"` on every `commands.run` and `files.write` call (the example does this).
+- **envd user.** Cube's envd serves only `root`; the E2B SDK defaults to `user`. The
+  example sets `e2b.envd.rpc.default_username = "root"` (after all imports) so that
+  `files.write` and all other SDK operations target the correct user. For `commands.run`
+  the user is also passed explicitly via `user="root"`.
 - **Cleanup safety.** If `Sandbox.create()` fails (network error, invalid template), the
   `finally` block guards against `UnboundLocalError` by checking `if sandbox is not None`.
   A nested try/except also prevents a `kill()` failure from masking the original exception.
@@ -312,7 +320,7 @@ finally:
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `permission denied` on file ops | envd user mismatch | Pass `user="root"` to every `commands.run` and `files.write` call |
+| `permission denied` on file ops | envd user mismatch | The example sets `e2b.envd.rpc.default_username = "root"` — ensure that line is present in your script |
 | `command not found: python` | Template lacks Python | Rebuild image with `python3` installed |
 | `ModuleNotFoundError: pandas` | Stack not in image | Add pandas/numpy/matplotlib to the Dockerfile |
 | `403 Forbidden - CubeEgress` | Default-deny, no allow rule | Allow the LLM host (and any extra hosts) |

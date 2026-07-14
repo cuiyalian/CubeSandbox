@@ -135,12 +135,17 @@ Agent 本身不变，只是工具体从本地 REPL 换成 Cube 沙箱。
 # langchain_agent_demo.py（节选）
 import os
 from dotenv import load_dotenv
+import e2b.envd.rpc as _e2b_rpc
+
+# Cube 的 envd 只服务 "root" 用户；E2B SDK 默认用 "user"。
+# 配置 RPC 层使其对所有文件系统操作指向 root。
+_e2b_rpc.default_username = "root"
+
 from e2b import Sandbox                       # E2B 兼容；连接 CubeAPI
 from langchain_core.tools import tool
 
 load_dotenv()
-# load_dotenv 后，脚本会校验 CUBE_TEMPLATE_ID 和 LLM_API_KEY 是否已设置，
-# 所有 Sandbox 调用都显式传入 user="root"。
+# load_dotenv 后，脚本会校验 CUBE_TEMPLATE_ID 和 LLM_API_KEY 是否已设置。
 
 
 @tool
@@ -151,7 +156,7 @@ def run_python(code: str) -> str:
         sandbox = Sandbox.create(
             template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
         )
-        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
+        sandbox.files.write("/workspace/_agent_code.py", code)
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
@@ -231,8 +236,9 @@ tools = [PythonREPLTool()]
 
 ## 注意事项
 
-- **envd 用户。** Cube 的 envd 只服务 `root`；E2B SDK 默认用 `user`，所以在每次 `commands.run`
-  和 `files.write` 调用时显式传入 `user="root"`（示例已这样做）。
+- **envd 用户。** Cube 的 envd 只服务 `root`；E2B SDK 默认用 `user`。示例在所有 import 之后
+  设置了 `e2b.envd.rpc.default_username = "root"`，使 `files.write` 等 SDK 操作能正确
+  定位用户。`commands.run` 调用同时显式传入 `user="root"`。
 - **清理安全。** 若 `Sandbox.create()` 抛出异常（网络错误、模板无效等），`finally` 通过
   `if sandbox is not None` 防护 `UnboundLocalError`。嵌套的 try/except 防止 `kill()`
   失败掩盖原始异常。
@@ -302,7 +308,7 @@ finally:
 
 | 现象 | 可能原因 | 解决办法 |
 |---|---|---|
-| 文件操作 `permission denied` | envd 用户不匹配 | 每次 `commands.run` 和 `files.write` 调用时传入 `user="root"` |
+| 文件操作 `permission denied` | envd 用户不匹配 | 确认脚本设置了 `e2b.envd.rpc.default_username = "root"` |
 | `command not found: python` | 模板缺少 Python | 重新构建包含 `python3` 的镜像 |
 | `ModuleNotFoundError: pandas` | 镜像未含该栈 | 在 Dockerfile 中加入 pandas/numpy/matplotlib |
 | `403 Forbidden - CubeEgress` | 默认拒绝且无放行规则 | 放行 LLM 主机（及其他所需主机） |
