@@ -86,8 +86,8 @@ func handleRedoTemplateAction(w http.ResponseWriter, r *http.Request, rt *CubeLo
 
 func createTemplateFromImage(w http.ResponseWriter, r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	_ = w
-	req := &types.CreateTemplateFromImageReq{}
-	if err := common.GetBodyReq(r, req); err != nil {
+	req, envdPayload, err := parseCreateTemplateFromImageRequest(r)
+	if err != nil {
 		return &types.CreateTemplateFromImageRes{
 			Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_MasterParamsError),
@@ -102,7 +102,7 @@ func createTemplateFromImage(w http.ResponseWriter, r *http.Request, rt *CubeLog
 		"Action":       "CreateTemplateFromImage",
 		"TemplateID":   req.TemplateID,
 	}))
-	job, err := templatecenter.SubmitTemplateFromImage(ctx, req, requestBaseURL(r))
+	job, err := templatecenter.SubmitTemplateFromImageWithEnvdPayload(ctx, req, requestBaseURL(r), envdPayload)
 	if err != nil {
 		return &types.CreateTemplateFromImageRes{
 			RequestID: req.RequestID,

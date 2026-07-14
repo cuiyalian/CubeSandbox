@@ -22,7 +22,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func ensureRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, source *image.PreparedSource, downloadBaseURL string, envdPayload *envdInjectionPayload) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, bool, error) {
+func ensureRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, source *image.PreparedSource, downloadBaseURL string, envdPayload *EnvdInjectionPayload) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, bool, error) {
 	var generatedReq *types.CreateCubeSandboxReq
 	withCubeCA := resolveWithCubeCA(req.WithCubeCA)
 	caPEM, caFingerprint, err := loadCubeEgressCA(ctx, withCubeCA)
@@ -235,7 +235,7 @@ func restoreRootfsArtifact(ctx context.Context, artifactID string) error {
 	return nil
 }
 
-func buildRootfsArtifact(ctx context.Context, record *models.RootfsArtifact, req *types.CreateTemplateFromImageReq, source *image.PreparedSource, downloadBaseURL string, caPEM []byte, caFingerprint string, envdPayload *envdInjectionPayload) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, error) {
+func buildRootfsArtifact(ctx context.Context, record *models.RootfsArtifact, req *types.CreateTemplateFromImageReq, source *image.PreparedSource, downloadBaseURL string, caPEM []byte, caFingerprint string, envdPayload *EnvdInjectionPayload) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, error) {
 	var caBakeResult cube_egress_ca.Result
 	opts := image.BuildOptions{ArtifactID: record.ArtifactID}
 	// Bake the CubeEgress root CA into the rootfs while it's still a mutable
