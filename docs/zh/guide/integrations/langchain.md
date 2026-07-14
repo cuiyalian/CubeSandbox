@@ -69,7 +69,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 python3-pip python3-venv ca-certificates git \
+        python3 python3-pip ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
 # 为可复现构建锁定版本，按需升级
@@ -172,7 +172,11 @@ def run_python(code: str) -> str:
             try:
                 sandbox.kill()
             except Exception:
-                pass  # 清理失败不能掩盖原始异常
+                print(
+                    "Warning: failed to kill sandbox:",
+                    traceback.format_exc(),
+                    file=sys.stderr,
+                )  # 清理失败不能掩盖原始异常
 ```
 
 ### 5. 运行 Agent
@@ -183,9 +187,9 @@ from langchain_core.messages import HumanMessage
 from langgraph.prebuilt import create_react_agent
 
 llm = ChatOpenAI(
-    model=os.getenv("CHAT_MODEL", "deepseek-v3"),
+    model=os.getenv("CHAT_MODEL") or "deepseek-v3",
     api_key=os.getenv("OPENAI_API_KEY") or os.getenv("TOKENHUB_API_KEY"),
-    base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
+    base_url=os.getenv("OPENAI_BASE_URL") or "https://tokenhub.tencentmaas.com/v1",
     timeout=60,
     max_retries=2,
     temperature=0,

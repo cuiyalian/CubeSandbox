@@ -8,7 +8,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 python3-pip python3-venv ca-certificates git \
+        python3 python3-pip ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
 # Pin data-science versions for reproducible builds. Bump as needed.

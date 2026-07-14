@@ -137,9 +137,9 @@ def run_python(code: str) -> str:
 
 def build_agent():
     llm = ChatOpenAI(
-        model=os.getenv("CHAT_MODEL", "deepseek-v3"),
+        model=os.getenv("CHAT_MODEL") or "deepseek-v3",
         api_key=_api_key,
-        base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
+        base_url=os.getenv("OPENAI_BASE_URL") or "https://tokenhub.tencentmaas.com/v1",
         timeout=60,
         max_retries=2,
         temperature=0,
