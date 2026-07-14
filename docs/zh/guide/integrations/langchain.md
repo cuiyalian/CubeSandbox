@@ -65,12 +65,15 @@ LangChain Agent 经常会暴露代码执行工具（数据分析、文件转换�
 ARG CUBE_BASE_IMAGE=ghcr.io/tencentcloud/cubesandbox-base:2026.16
 FROM ${CUBE_BASE_IMAGE}
 
+ARG DEBIAN_FRONTEND=noninteractive
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-venv ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --no-cache-dir pandas numpy matplotlib scikit-learn
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+        pandas numpy matplotlib scikit-learn
 
 WORKDIR /workspace
 
@@ -135,29 +138,37 @@ from dotenv import load_dotenv
 from e2b import Sandbox                       # E2B 兼容；连接 CubeAPI
 from langchain_core.tools import tool
 
-# Cube 的 envd 只服务 "root" 用户
-import e2b.envd.rpc as _rpc
-_rpc.default_username = "root"
 load_dotenv()
+# load_dotenv 后，脚本会校验 CUBE_TEMPLATE_ID 和 LLM_API_KEY 是否已设置，
+# 所有 Sandbox 调用都显式传入 user="root"。
 
 
 @tool
 def run_python(code: str) -> str:
     """在 Cube Sandbox MicroVM 内执行 Python，并返回 stdout/stderr。"""
-    sandbox = Sandbox.create(template=os.environ["CUBE_TEMPLATE_ID"], timeout=300)
+    sandbox = None
     try:
-        sandbox.files.write("/workspace/_agent_code.py", code)
+        sandbox = Sandbox.create(
+            template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
+        )
+        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
-        out = []
+        out_list: list[str] = []
         if res.stdout:
-            out.append(res.stdout)
+            out_list.append(res.stdout)
         if res.stderr:
-            out.append("stderr:\n" + res.stderr)
-        return "\n".join(out) or "(无输出)"
+            out_list.append("stderr:\n" + res.stderr)
+        if not out_list:
+            out_list.append(f"(exit code {res.exit_code})" if res.exit_code != 0 else "(无输出)")
+        return "\n".join(out_list)
     finally:
-        sandbox.kill()
+        if sandbox is not None:
+            try:
+                sandbox.kill()
+            except Exception:
+                pass  # 清理失败不能掩盖原始异常
 ```
 
 ### 5. 运行 Agent
@@ -220,11 +231,14 @@ tools = [PythonREPLTool()]
 
 ## 注意事项
 
-- **envd 用户。** Cube 的 envd 只服务 `root`；E2B SDK 默认用 `user`，所以要设置
-  `e2b.envd.rpc.default_username = "root"`（示例已设置），或在每次 `commands.run` 传入
-  `user="root"`。
-- **文件系统用户。** `sandbox.files.write` 同样针对 `root`；保留用户名补丁，否则写入会落到错误的
-  home 目录。
+- **envd 用户。** Cube 的 envd 只服务 `root`；E2B SDK 默认用 `user`，所以在每次 `commands.run`
+  和 `files.write` 调用时显式传入 `user="root"`（示例已这样做）。
+- **清理安全。** 若 `Sandbox.create()` 抛出异常（网络错误、模板无效等），`finally` 通过
+  `if sandbox is not None` 防护 `UnboundLocalError`。嵌套的 try/except 防止 `kill()`
+  失败掩盖原始异常。
+- **每次工具调用创建新沙箱。** 示例在每次 `run_python` 调用时创建并销毁一个全新 MicroVM。
+  ReAct Agent 通常每轮问题需要 3-8 次工具调用，每次都需完整生命周期。生产环境建议在 Agent
+  循环内保持单个 `Sandbox` 存活，用 `commands.run` 复用于每个代码片段。
 - **状态不跨轮次保留。** 与 E2B code-interpreter（Jupyter）变体不同，`commands.run` 每次都是全新
   进程，变量/导入不会在工具调用间存续。把片段需要的一切内联进去，或把中间状态写到 `/workspace`
   再读回。
@@ -288,7 +302,7 @@ finally:
 
 | 现象 | 可能原因 | 解决办法 |
 |---|---|---|
-| 文件操作 `permission denied` | envd 用户不匹配 | 设置 `e2b.envd.rpc.default_username = "root"` |
+| 文件操作 `permission denied` | envd 用户不匹配 | 每次 `commands.run` 和 `files.write` 调用时传入 `user="root"` |
 | `command not found: python` | 模板缺少 Python | 重新构建包含 `python3` 的镜像 |
 | `ModuleNotFoundError: pandas` | 镜像未含该栈 | 在 Dockerfile 中加入 pandas/numpy/matplotlib |
 | `403 Forbidden - CubeEgress` | 默认拒绝且无放行规则 | 放行 LLM 主机（及其他所需主机） |

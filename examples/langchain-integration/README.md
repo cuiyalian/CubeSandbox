@@ -42,7 +42,8 @@ python langchain_agent_demo.py
 python langchain_agent_demo.py --question "Train a linear model on the dataset and report RMSE."
 ```
 
-The agent writes a `sales.csv` seed into the sandbox, then uses the `run_python` tool to
+The template image pre-seeds `sales.csv` under `/workspace`, so the agent can
+directly load and analyze it. The agent uses the `run_python` tool to
 compute monthly revenue and plot a line chart — all executed inside the MicroVM.
 
 ## Files

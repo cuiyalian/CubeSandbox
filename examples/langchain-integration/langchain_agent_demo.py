@@ -24,22 +24,40 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 
 from dotenv import load_dotenv
 
-# cube-sandbox runtime patch: envd only serves the "root" user, while the E2B
-# SDK defaults to "user". Force FS ops to root (mirrors the other examples).
-import e2b.envd.rpc as _rpc
+load_dotenv()
 
-_rpc.default_username = "root"
+# ---------------------------------------------------------------------------
+# Environment variable validation — fail fast with clear messages
+# ---------------------------------------------------------------------------
+_REQUIRED_ENV = {
+    "CUBE_TEMPLATE_ID": "set CUBE_TEMPLATE_ID=<template-id> in .env",
+}
+_UNSET = []
+for var, hint in _REQUIRED_ENV.items():
+    if not os.environ.get(var):
+        _UNSET.append(f"  {var} — {hint}")
+if _UNSET:
+    print("Missing required environment variables:", file=sys.stderr)
+    print("\n".join(_UNSET), file=sys.stderr)
+    sys.exit(1)
+
+_api_key = os.getenv("OPENAI_API_KEY") or os.getenv("TOKENHUB_API_KEY")
+if not _api_key:
+    print(
+        "Missing LLM API key. Set either OPENAI_API_KEY or TOKENHUB_API_KEY in .env",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 from e2b import Sandbox  # E2B-compatible; talks to CubeAPI via E2B_API_URL
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
-
-load_dotenv()
 
 
 @tool
@@ -52,9 +70,12 @@ def run_python(code: str) -> str:
     The template image pre-seeds /workspace/sales.csv so the default demo
     question works without external inputs.
     """
-    sandbox = Sandbox.create(template=os.environ["CUBE_TEMPLATE_ID"], timeout=300)
+    sandbox = None
     try:
-        sandbox.files.write("/workspace/_agent_code.py", code)
+        sandbox = Sandbox.create(
+            template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
+        )
+        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
@@ -63,15 +84,25 @@ def run_python(code: str) -> str:
             out.append(res.stdout)
         if res.stderr:
             out.append("stderr:\n" + res.stderr)
-        return "\n".join(out) or "(no output)"
+        if not out:
+            # Distinguish "no output" from "non-zero exit with nothing printed"
+            if res.exit_code != 0:
+                out.append(f"(exit code {res.exit_code})")
+            else:
+                out.append("(no output)")
+        return "\n".join(out)
     finally:
-        sandbox.kill()
+        if sandbox is not None:
+            try:
+                sandbox.kill()
+            except Exception:
+                pass  # cleanup failure must not mask the original exception
 
 
 def build_agent():
     llm = ChatOpenAI(
         model=os.getenv("CHAT_MODEL", "deepseek-v3"),
-        api_key=os.getenv("OPENAI_API_KEY") or os.getenv("TOKENHUB_API_KEY"),
+        api_key=_api_key,
         base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
         temperature=0,
     )

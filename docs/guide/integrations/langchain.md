@@ -68,12 +68,15 @@ listens on `:49983`).
 ARG CUBE_BASE_IMAGE=ghcr.io/tencentcloud/cubesandbox-base:2026.16
 FROM ${CUBE_BASE_IMAGE}
 
+ARG DEBIAN_FRONTEND=noninteractive
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-venv ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --no-cache-dir pandas numpy matplotlib scikit-learn
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+        pandas numpy matplotlib scikit-learn
 
 WORKDIR /workspace
 
@@ -139,29 +142,37 @@ from dotenv import load_dotenv
 from e2b import Sandbox                       # E2B-compatible; talks to CubeAPI
 from langchain_core.tools import tool
 
-# Cube's envd serves only the "root" user
-import e2b.envd.rpc as _rpc
-_rpc.default_username = "root"
 load_dotenv()
+# After load_dotenv, the script validates CUBE_TEMPLATE_ID and LLM_API_KEY
+# are set, then proceeds with an explicit user="root" on every Sandbox call.
 
 
 @tool
 def run_python(code: str) -> str:
     """Execute Python inside a Cube Sandbox MicroVM and return stdout/stderr."""
-    sandbox = Sandbox.create(template=os.environ["CUBE_TEMPLATE_ID"], timeout=300)
+    sandbox = None
     try:
-        sandbox.files.write("/workspace/_agent_code.py", code)
+        sandbox = Sandbox.create(
+            template=os.environ["CUBE_TEMPLATE_ID"], timeout=300
+        )
+        sandbox.files.write("/workspace/_agent_code.py", code, user="root")
         res = sandbox.commands.run(
             "python3 /workspace/_agent_code.py", user="root", timeout=120
         )
-        out = []
+        out: list[str] = []
         if res.stdout:
             out.append(res.stdout)
         if res.stderr:
             out.append("stderr:\n" + res.stderr)
-        return "\n".join(out) or "(no output)"
+        if not out:
+            out.append(f"(exit code {res.exit_code})" if res.exit_code != 0 else "(no output)")
+        return "\n".join(out)
     finally:
-        sandbox.kill()
+        if sandbox is not None:
+            try:
+                sandbox.kill()
+            except Exception:
+                pass  # cleanup failure must not mask the original exception
 ```
 
 ### 5. Run the agent
@@ -226,11 +237,15 @@ Replace `PythonREPLTool` with the `run_python` Cube tool above to get isolation 
 
 ## Caveats
 
-- **envd user.** Cube's envd serves only `root`; the E2B SDK defaults to `user`, so set
-  `e2b.envd.rpc.default_username = "root"` (the example does this) or pass `user="root"` on
-  every `commands.run`.
-- **Filesystem user.** `sandbox.files.write` likewise targets `root`; keep the username patch
-  in place or your writes may land under the wrong home.
+- **envd user.** Cube's envd serves only `root`; the E2B SDK defaults to `user`, so pass
+  `user="root"` on every `commands.run` and `files.write` call (the example does this).
+- **Cleanup safety.** If `Sandbox.create()` fails (network error, invalid template), the
+  `finally` block guards against `UnboundLocalError` by checking `if sandbox is not None`.
+  A nested try/except also prevents a `kill()` failure from masking the original exception.
+- **New sandbox per tool call.** The demo creates + destroys a fresh MicroVM on every
+  `run_python` invocation. A ReAct agent typically makes 3-8 tool calls per query, so each
+  one pays the full lifecycle cost. For production, consider keeping a single `Sandbox`
+  alive across the agent loop and reusing `commands.run` for each snippet.
 - **State does not persist across turns.** Unlike the E2B code-interpreter (Jupyter) variant,
   `commands.run` starts a fresh process each call, so variables/imports do not survive between
   tool invocations. Inline everything the snippet needs, or write intermediate state to
@@ -297,7 +312,7 @@ finally:
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `permission denied` on file ops | envd user mismatch | Set `e2b.envd.rpc.default_username = "root"` |
+| `permission denied` on file ops | envd user mismatch | Pass `user="root"` to every `commands.run` and `files.write` call |
 | `command not found: python` | Template lacks Python | Rebuild image with `python3` installed |
 | `ModuleNotFoundError: pandas` | Stack not in image | Add pandas/numpy/matplotlib to the Dockerfile |
 | `403 Forbidden - CubeEgress` | Default-deny, no allow rule | Allow the LLM host (and any extra hosts) |

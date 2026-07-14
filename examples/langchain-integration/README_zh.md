@@ -42,8 +42,8 @@ python langchain_agent_demo.py
 python langchain_agent_demo.py --question "在数据集上训练线性模型并报告 RMSE。"
 ```
 
-Agent 会先向沙箱写入 `sales.csv` 种子数据，再用 `run_python` 工具计算月营收并画折线图——
-全部在 MicroVM 内执行。
+模板镜像已在 `/workspace` 下预置了 `sales.csv` 种子数据，Agent 可直接加载分析。
+Agent 通过 `run_python` 工具计算月营收并画折线图——全部在 MicroVM 内执行。
 
 ## 文件
 
