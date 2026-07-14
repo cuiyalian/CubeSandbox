@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import traceback
 
 from dotenv import load_dotenv
 
@@ -36,6 +37,15 @@ load_dotenv()
 _cube_ssl = os.environ.get("CUBE_SSL_CERT_FILE")
 if _cube_ssl and os.path.isfile(_cube_ssl):
     os.environ["SSL_CERT_FILE"] = _cube_ssl
+
+# Warn when running over plain HTTP (sandbox traffic in cleartext)
+_e2b_api_url = os.environ.get("E2B_API_URL", "")
+if _e2b_api_url.startswith("http://"):
+    print(
+        "Warning: E2B_API_URL uses plain HTTP — sandbox traffic (code, keys, data) "
+        "is transmitted in cleartext.",
+        file=sys.stderr,
+    )
 
 # ---------------------------------------------------------------------------
 # Environment variable validation — fail fast with clear messages
@@ -105,13 +115,24 @@ def run_python(code: str) -> str:
                 out.append(f"(exit code {res.exit_code})")
             else:
                 out.append("(no output)")
-        return "\n".join(out)
+        result = "\n".join(out)
+        # Cap output size to avoid overflowing the LLM context window
+        _MAX_OUTPUT_CHARS = 8192
+        if len(result) > _MAX_OUTPUT_CHARS:
+            result = result[:_MAX_OUTPUT_CHARS] + (
+                f"\n... (truncated, {len(result)} total chars)"
+            )
+        return result
     finally:
         if sandbox is not None:
             try:
                 sandbox.kill()
             except Exception:
-                pass  # cleanup failure must not mask the original exception
+                print(
+                    "Warning: failed to kill sandbox:",
+                    traceback.format_exc(),
+                    file=sys.stderr,
+                )
 
 
 def build_agent():

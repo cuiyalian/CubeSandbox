@@ -186,6 +186,8 @@ llm = ChatOpenAI(
     model=os.getenv("CHAT_MODEL", "deepseek-v3"),
     api_key=os.getenv("OPENAI_API_KEY") or os.getenv("TOKENHUB_API_KEY"),
     base_url=os.getenv("OPENAI_BASE_URL", "https://tokenhub.tencentmaas.com/v1"),
+    timeout=60,
+    max_retries=2,
     temperature=0,
 )
 agent = create_react_agent(llm, [run_python])
