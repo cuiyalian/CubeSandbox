@@ -75,8 +75,9 @@ RUN apt-get update \
         python3 python3-pip python3-venv ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
+# Pin data-science versions for reproducible builds. Bump as needed.
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
-        pandas numpy matplotlib scikit-learn
+        pandas==2.2.3 numpy==1.26.4 matplotlib==3.9.3 scikit-learn==1.6.1
 
 WORKDIR /workspace
 
