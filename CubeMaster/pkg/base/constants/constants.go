@@ -85,6 +85,11 @@ const (
 
 	CubeAnnotationsVirtiofsCache = "cube.master.virtiofs.cache"
 
+	CubeAnnotationsInjectEnvd       = "cube.master.inject_envd"
+	CubeAnnotationsInjectEnvdOptIn  = "true"
+	CubeAnnotationsEnvdSidecarImage = "cube.master.envd_sidecar_image"
+	CubeEnvdInImagePath             = "/usr/local/bin/envd"
+
 	// CubeAnnotationComponentsPrefix is the namespace for pre-installed
 	// runtime-component metadata carried on templates/sandboxes.
 	CubeAnnotationComponentsPrefix = "cube.master.components."
