@@ -46,6 +46,10 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		rsp.Ret.RetMsg = "action should be pause or resume"
 		return
 	}
+	if req.Action == "resume" && req.Timeout != nil && *req.Timeout < 0 {
+		timeout := types.NeverTimeout
+		req.Timeout = &timeout
+	}
 
 	var hostIP string
 	if v := localcache.GetSandboxCache(req.SandboxID); v != nil {
@@ -58,6 +62,7 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		return
 	}
 	if config.GetConfig().Common.MockUpdateAction {
+		publishUpdateTimeout(ctx, req)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
 		rsp.Ret.RetMsg = "mock update action success"
 		return
@@ -89,5 +94,15 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 	}
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
+	if rsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
+		publishUpdateTimeout(ctx, req)
+	}
 	return
+}
+
+func publishUpdateTimeout(ctx context.Context, req *types.UpdateRequest) {
+	if req == nil || req.Action != "resume" || req.Timeout == nil {
+		return
+	}
+	refreshTimeoutMeta(ctx, req.SandboxID, *req.Timeout)
 }
