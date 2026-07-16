@@ -11,10 +11,11 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 
 import { Skeleton } from '@/components/ui/skeleton';
-import { ArrowLeft, Pause, Play, Trash2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Pause, Play, RefreshCw, SquareTerminal, Trash2 } from 'lucide-react';
 import { cn, formatBytes, formatRelative } from '@/lib/utils';
 import { formatSandboxActionError } from '@/lib/sandboxActionError';
 import { SandboxActionErrorBanner } from '@/components/SandboxActionErrorBanner';
+import { TerminalDialog } from '@/components/TerminalDialog';
 
 // ── Log level colors ────────────────────────────────────────────────────────
 const LEVEL_CLASS: Record<string, string> = {
@@ -61,6 +62,8 @@ export default function SandboxDetailPage() {
   }, [logs.data]);
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalSessionActive, setTerminalSessionActive] = useState(false);
   const onLifecycleError = (err: unknown) => {
     setActionError(formatSandboxActionError(err, t));
   };
@@ -97,6 +100,10 @@ export default function SandboxDetailPage() {
   const state = data?.state ?? 'running';
   const tone = state === 'paused' || state === 'pausing' ? 'warn' : state === 'running' ? 'ok' : 'mute';
   const entries = logs.data?.logs ?? [];
+  const containers = data?.containers ?? [];
+  const hasRunningContainer = containers.some((container) => container.state === 'running');
+  const terminalDisabled = isLoading || state !== 'running' || !hasRunningContainer;
+  const pauseDisabled = pause.isPending || terminalSessionActive;
 
   return (
     <div className="animate-fade-in space-y-5">
@@ -117,12 +124,25 @@ export default function SandboxDetailPage() {
           </p>
         </div>
         <div className="flex gap-2">
+          <Button
+            variant="outline"
+            onClick={() => setTerminalOpen(true)}
+            disabled={terminalDisabled}
+            title={terminalDisabled ? t('terminal.unavailable') : t('actions.terminal')}
+          >
+            <SquareTerminal size={14} /> {t('actions.terminal')}
+          </Button>
           {state === 'paused' ? (
             <Button variant="outline" onClick={() => resume.mutate()} disabled={resume.isPending}>
               <Play size={14} /> {t('actions.resume')}
             </Button>
           ) : (
-            <Button variant="outline" onClick={() => pause.mutate()} disabled={pause.isPending}>
+            <Button
+              variant="outline"
+              onClick={() => pause.mutate()}
+              disabled={pauseDisabled}
+              title={terminalSessionActive ? t('terminal.closeBeforePause') : t('actions.pause')}
+            >
               <Pause size={14} /> {t('actions.pause')}
             </Button>
           )}
@@ -248,6 +268,14 @@ export default function SandboxDetailPage() {
           )}
         </pre>
       </Card>
+
+      <TerminalDialog
+        open={terminalOpen}
+        onOpenChange={setTerminalOpen}
+        onSessionActiveChange={setTerminalSessionActive}
+        sandboxID={sandboxID}
+        containers={containers}
+      />
     </div>
   );
 }

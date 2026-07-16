@@ -31,6 +31,7 @@
     "unknown": "Unknown error",
     "actionFailed": "Action failed: {{message}}",
     "conflict": "{{message}}",
+    "closeTerminalBeforePause": "Close any open terminal session before pausing this sandbox.",
     "resumeCapacity": "Insufficient node capacity to resume this sandbox. Free capacity and retry.",
     "resumeCapacityDetail": "Insufficient memory to resume (need {{need}}, used {{used}}, quota {{quota}})",
     "resumeCapacityDetailCpu": "Insufficient CPU to resume (need {{need}}, used {{used}}, quota {{quota}})"

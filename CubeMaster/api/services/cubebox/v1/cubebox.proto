@@ -18,6 +18,9 @@ service CubeboxMgr {
   rpc List(ListCubeSandboxRequest) returns (ListCubeSandboxResponse);
   rpc Update(UpdateCubeSandboxRequest) returns (UpdateCubeSandboxResponse);
   rpc Exec(ExecCubeSandboxRequest) returns (ExecCubeSandboxResponse);
+  // Terminal opens an interactive TTY exec session and streams raw terminal
+  // bytes plus small JSON-like control events over gRPC.
+  rpc Terminal(stream TerminalFrame) returns (stream TerminalFrame);
   // AppSnapshot creates a cubebox, makes an app snapshot, and destroys the cubebox.
   // Required annotations:
   //   - cube.master.appsnapshot.create: "true"
@@ -786,6 +789,33 @@ message ExecCubeSandboxResponse {
   string requestID     = 1;
   // Ret.
   cubelet.services.errorcode.v1.Ret ret   = 2;
+}
+
+message TerminalFrame {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    INIT = 1;
+    INPUT = 2;
+    OUTPUT = 3;
+    RESIZE = 4;
+    EXIT = 5;
+    ERROR = 6;
+    CLOSE = 7;
+    PING = 8;
+    PONG = 9;
+    STATUS = 10;
+  }
+
+  Type type = 1;
+  string requestID = 2;
+  string sandbox_id = 3;
+  string container_id = 4;
+  string session_id = 5;
+  bytes data = 6;
+  uint32 rows = 7;
+  uint32 cols = 8;
+  int32 exit_code = 9;
+  string message = 10;
 }
 
 // AppSnapshotRequest is the request for creating an app snapshot.

@@ -296,8 +296,41 @@ impl Task for TaskService {
         );
         let mut sb = self.sandbox.lock().await;
         if sb.paused().await {
-            errf!(self.log, "sandbox not in normal state");
-            return Err(Others(format!("sandbox not in normal state")));
+            if !is_sandbox_task_delete(&req.exec_id) {
+                errf!(self.log, "sandbox not in normal state");
+                return Err(Others(format!("sandbox not in normal state")));
+            }
+            let (exit_code, exit_tm) = match sb.delete_paused_container(&req.id).await {
+                Err(e) => {
+                    errf!(self.log, "delete paused container failed:{}", e);
+                    return Err(e.into());
+                }
+                Ok((code, tm)) => {
+                    let e_tm = protobuf::well_known_types::timestamp::Timestamp {
+                        seconds: tm.timestamp(),
+                        ..Default::default()
+                    };
+                    let event = TaskDelete {
+                        container_id: req.id.clone(),
+                        pid: sb.pid(),
+                        exit_status: code,
+                        exited_at: Some(e_tm.clone()).into(),
+                        ..Default::default()
+                    };
+                    let topic = event.topic();
+                    self.tx_event(topic, Box::new(event)).await;
+                    (code, e_tm)
+                }
+            };
+            stat.set_ok();
+            infof!(self.log, "delete paused req finish");
+            self.exit.signal();
+            return Ok(api::DeleteResponse {
+                pid: sb.pid(),
+                exit_status: exit_code,
+                exited_at: Some(exit_tm).into(),
+                ..Default::default()
+            });
         }
         let (exit_code, exit_tm) = {
             if req.exec_id.is_empty() {
@@ -558,8 +591,23 @@ impl Task for TaskService {
     async fn resize_pty(
         &self,
         _ctx: &TtrpcContext,
-        _req: api::ResizePtyRequest,
+        req: api::ResizePtyRequest,
     ) -> TtrpcResult<api::Empty> {
+        let sb = self.sandbox.lock().await;
+        sb.resize_exec_pty(&req.id, &req.exec_id, req.width, req.height)
+            .await
+            .map_err(|e| {
+                errf!(
+                    self.log,
+                    "resize pty failed, id:{}, exec_id:{}, width:{}, height:{}, err:{}",
+                    req.id,
+                    req.exec_id,
+                    req.width,
+                    req.height,
+                    e
+                );
+                e
+            })?;
         Ok(api::Empty::default())
     }
 
@@ -630,6 +678,10 @@ fn is_internal_probe_exec_id(exec_id: &str) -> bool {
     exec_id.starts_with(INTERNAL_PROBE_EXEC_ID_PREFIX)
 }
 
+fn is_sandbox_task_delete(exec_id: &str) -> bool {
+    exec_id.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +695,12 @@ mod tests {
         assert!(!is_internal_probe_exec_id(
             "user-cubesandbox-internal-probe-4e7d6a"
         ));
+    }
+
+    #[test]
+    fn paused_delete_only_allows_sandbox_task() {
+        assert!(is_sandbox_task_delete(""));
+        assert!(!is_sandbox_task_delete("exec-1"));
     }
 }
 

@@ -1042,6 +1042,23 @@ impl SandBox {
         Ok((code, tm))
     }
 
+    pub async fn delete_paused_container(&mut self, id: &String) -> Result<(u32, DateTime<Utc>)> {
+        {
+            let state = self.state.lock().await;
+            if *state != SandBoxState::Paused {
+                return Err(Error::Other("sandbox not paused".to_string()));
+            }
+        }
+        let mut containers = self.containers.lock().await;
+        match containers.remove(id) {
+            Some(container) => {
+                container.notify_vm_shutdown().await;
+                Ok((0, Utc::now()))
+            }
+            None => Err(Error::NotFoundError(format!("not found container:{}", id))),
+        }
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -1091,6 +1108,20 @@ impl SandBox {
         let mut containers = self.containers.lock().await;
         if let Some(c) = containers.get_mut(id) {
             return c.start_exec(exec_id).await;
+        }
+        Err(Error::NotFoundError(format!("not found container:{}", id)))
+    }
+
+    pub async fn resize_exec_pty(
+        &self,
+        id: &String,
+        exec_id: &String,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let mut containers = self.containers.lock().await;
+        if let Some(c) = containers.get_mut(id) {
+            return c.resize_pty(exec_id, width, height).await;
         }
         Err(Error::NotFoundError(format!("not found container:{}", id)))
     }

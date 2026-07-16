@@ -695,7 +695,10 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
             }
             else {
                 unistd::setsid().context("create a new session")?;
-                unsafe { libc::ioctl(0, libc::TIOCSCTTY) };
+                let ret = unsafe { libc::ioctl(0, libc::TIOCSCTTY, 1) };
+                Errno::result(ret)
+                    .map(drop)
+                    .context("set controlling terminal")?;
             }
         }
     }

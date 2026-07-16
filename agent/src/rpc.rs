@@ -451,7 +451,21 @@ impl AgentService {
             if p.init && sig == libc::SIGTERM && !is_signal_handled(&proc_status_file, sig as u32) {
                 sig = libc::SIGKILL;
             }
+            let process_pid = Pid::from_raw(p.pid);
+            let process_pid_raw = p.pid;
             p.signal(sig)?;
+            if !eid.is_empty() && sig == libc::SIGKILL {
+                if let Err(err) = signal_process_group_if_leader(eid.as_str(), process_pid, sig) {
+                    warn!(
+                        sl!(),
+                        "signal process group failed";
+                        "container-id" => cid.clone(),
+                        "exec-id" => eid.clone(),
+                        "pid" => process_pid_raw,
+                        "error" => format!("{:?}", err),
+                    );
+                }
+            }
 
             if p.init && sig == libc::SIGKILL {
                 let ctr = sandbox
@@ -1954,6 +1968,28 @@ fn append_guest_hooks(s: &Sandbox, oci: &mut Spec) -> Result<()> {
     Ok(())
 }
 
+fn signal_process_group_if_leader(exec_id: &str, pid: Pid, sig: libc::c_int) -> Result<()> {
+    if exec_id.is_empty() || sig != libc::SIGKILL {
+        return Ok(());
+    }
+
+    let pid_raw: libc::pid_t = pid.into();
+    let sid = unistd::getsid(Some(pid))
+        .with_context(|| format!("get session id for exec process {}", pid_raw))?;
+    if !should_signal_process_group(exec_id, sig, pid, sid) {
+        return Ok(());
+    }
+
+    let res = unsafe { libc::kill(-pid_raw, sig) };
+    Errno::result(res)
+        .map(drop)
+        .with_context(|| format!("signal process group {}", pid_raw))
+}
+
+fn should_signal_process_group(exec_id: &str, sig: libc::c_int, pid: Pid, sid: Pid) -> bool {
+    !exec_id.is_empty() && sig == libc::SIGKILL && sid == pid
+}
+
 // Check if the container process installed the
 // handler for specific signal.
 fn is_signal_handled(proc_status_file: &str, signum: u32) -> bool {
@@ -2350,6 +2386,39 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    #[test]
+    fn test_should_signal_process_group_only_for_sigkill_exec_session_leader() {
+        let pid = Pid::from_raw(1000);
+
+        assert!(should_signal_process_group("exec-1", libc::SIGKILL, pid, pid));
+        assert!(!should_signal_process_group(
+            "",
+            libc::SIGKILL,
+            pid,
+            pid
+        ));
+        assert!(!should_signal_process_group(
+            "exec-1",
+            libc::SIGTERM,
+            pid,
+            pid
+        ));
+        assert!(!should_signal_process_group(
+            "exec-1",
+            libc::SIGKILL,
+            pid,
+            Pid::from_raw(999)
+        ));
+    }
+
+    #[test]
+    fn test_signal_process_group_skips_init_and_non_sigkill_without_getsid() {
+        let invalid_pid = Pid::from_raw(-1);
+
+        assert!(signal_process_group_if_leader("", invalid_pid, libc::SIGKILL).is_ok());
+        assert!(signal_process_group_if_leader("exec-1", invalid_pid, libc::SIGTERM).is_ok());
     }
 
     #[tokio::test]

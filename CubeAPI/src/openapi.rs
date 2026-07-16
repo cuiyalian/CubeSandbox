@@ -14,11 +14,11 @@ use crate::{
     models::{
         ApiError, ClusterOverview, ComponentMatrixRowView, ComponentVersionGroupView,
         ComponentVersionView, ControlPlaneVersionView, NodeComponentEntryView, NodeConditionView,
-        NodeResourcesView, NodeVersionRowView, NodeView, ResumedSandbox, Sandbox, SandboxDetail,
-        SandboxLogEntry, SandboxLogsV2Response, SandboxState, SandboxVolumeMount,
+        NodeResourcesView, NodeVersionRowView, NodeView, ResumedSandbox, Sandbox, SandboxContainer,
+        SandboxDetail, SandboxLogEntry, SandboxLogsV2Response, SandboxState, SandboxVolumeMount,
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateNodeCompatView, TemplateSummary,
-        VersionMatrixView,
+        TerminalSessionRequest, TerminalSessionResponse, VersionMatrixView,
     },
 };
 
@@ -65,7 +65,9 @@ impl Modify for SecurityAddon {
         handlers::sandboxes::kill_sandbox,
         handlers::sandboxes::pause_sandbox,
         handlers::sandboxes::resume_sandbox,
-        handlers::sandboxes::get_sandbox_logs_v2
+        handlers::sandboxes::get_sandbox_logs_v2,
+        handlers::terminal::create_terminal_session,
+        handlers::terminal::terminal_ws
     ),
     components(schemas(
         ApiError,
@@ -89,11 +91,14 @@ impl Modify for SecurityAddon {
         TemplateCompatMatrixView,
         TemplateCompatAdoptResponseView,
         SandboxState,
+        SandboxContainer,
         SandboxVolumeMount,
         crate::models::ListedSandbox,
         SandboxDetail,
         Sandbox,
         ResumedSandbox,
+        TerminalSessionRequest,
+        TerminalSessionResponse,
         SandboxLogEntry,
         SandboxLogsV2Response
     )),
@@ -105,7 +110,8 @@ impl Modify for SecurityAddon {
         (name = "health", description = "Health and liveness"),
         (name = "cluster", description = "Cluster and node inventory"),
         (name = "templates", description = "Template catalog"),
-        (name = "sandboxes", description = "Sandbox lifecycle and logs")
+        (name = "sandboxes", description = "Sandbox lifecycle and logs"),
+        (name = "terminal", description = "Interactive sandbox terminal sessions")
     )
 )]
 struct ApiDoc;

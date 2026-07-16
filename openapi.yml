@@ -1,8 +1,3 @@
----
-# Copyright (c) 2026 Tencent Inc.
-# SPDX-License-Identifier: Apache-2.0
-#
-
 openapi: 3.1.0
 info:
   title: CubeAPI
@@ -255,6 +250,76 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/terminal/sessions:
+    post:
+      tags:
+      - terminal
+      operationId: create_terminal_session
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TerminalSessionRequest'
+        required: true
+      responses:
+        '201':
+          description: Short-lived WebSocket terminal ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TerminalSessionResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Sandbox or container is not running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/terminal/ws:
+    get:
+      tags:
+      - terminal
+      operationId: terminal_ws
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      - name: ticket
+        in: query
+        description: Short-lived one-time terminal ticket
+        required: true
+        schema:
+          type: string
+      responses:
+        '101':
+          description: WebSocket upgrade
+        '401':
+          description: Invalid or expired ticket
           content:
             application/json:
               schema:
@@ -829,6 +894,30 @@ components:
           type:
           - string
           - 'null'
+    SandboxContainer:
+      type: object
+      description: Container metadata surfaced on sandbox detail for WebUI terminal selection.
+      required:
+      - containerID
+      - name
+      - status
+      - state
+      - image
+      - type
+      properties:
+        containerID:
+          type: string
+        image:
+          type: string
+        name:
+          type: string
+        state:
+          type: string
+        status:
+          type: integer
+          format: int32
+        type:
+          type: string
     SandboxDetail:
       type: object
       description: Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -849,6 +938,10 @@ components:
           - 'null'
         clientID:
           type: string
+        containers:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxContainer'
         cpuCount:
           type: integer
           format: int32
@@ -1019,15 +1112,15 @@ components:
           - 'null'
           description: Whether public internet access is allowed for sandboxes from this template.
         createRequest: {}
+        instanceType:
+          type:
+          - string
+          - 'null'
         jobID:
           type:
           - string
           - 'null'
           description: Latest create/rebuild job id for the template.
-        instanceType:
-          type:
-          - string
-          - 'null'
         lastError:
           type:
           - string
@@ -1105,6 +1198,11 @@ components:
           type:
           - string
           - 'null'
+        jobID:
+          type:
+          - string
+          - 'null'
+          description: Latest create/rebuild job id for the template.
         lastError:
           type:
           - string
@@ -1117,11 +1215,32 @@ components:
           type:
           - string
           - 'null'
-        jobID:
+    TerminalSessionRequest:
+      type: object
+      description: Request body for POST /sandboxes/{sandboxID}/terminal/sessions.
+      properties:
+        containerID:
           type:
           - string
           - 'null'
-          description: Latest create/rebuild job id for the template.
+    TerminalSessionResponse:
+      type: object
+      description: Response for POST /sandboxes/{sandboxID}/terminal/sessions.
+      required:
+      - sessionID
+      - ticket
+      - websocketURL
+      - expiresAt
+      properties:
+        expiresAt:
+          type: string
+          format: date-time
+        sessionID:
+          type: string
+        ticket:
+          type: string
+        websocketURL:
+          type: string
     VersionMatrixView:
       type: object
       description: Full node x component version matrix.
@@ -1158,3 +1277,5 @@ tags:
   description: Template catalog
 - name: sandboxes
   description: Sandbox lifecycle and logs
+- name: terminal
+  description: Interactive sandbox terminal sessions
