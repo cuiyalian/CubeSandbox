@@ -19,6 +19,7 @@ import (
 var deleteTemplateFn = templatecenter.DeleteTemplate
 var getTemplateInfoFn = templatecenter.GetTemplateInfo
 var getTemplateRequestFn = templatecenter.GetTemplateRequest
+var resolveTemplateIdentifierFn = templatecenter.ResolveTemplateIdentifier
 
 type templateResponse struct {
 	*types.Res
@@ -49,6 +50,7 @@ type templateSummary struct {
 	Version      string `json:"version,omitempty"`
 	Status       string `json:"status,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
+	DisplayName  string `json:"display_name,omitempty"`
 	CreatedAt    string `json:"created_at,omitempty"`
 	ImageInfo    string `json:"image_info,omitempty"`
 	JobID        string `json:"job_id,omitempty"`
@@ -215,7 +217,22 @@ func getTemplate(w http.ResponseWriter, r *http.Request, rt *CubeLog.RequestTrac
 	if templateID == "" {
 		return listTemplates(r, rt)
 	}
-	info, err := getTemplateInfoFn(r.Context(), templateID)
+	resolvedTemplateID, err := resolveTemplateIdentifierFn(r.Context(), templateID)
+	if err != nil {
+		code := int(errorcode.ErrorCode_MasterInternalError)
+		if errors.Is(err, templatecenter.ErrTemplateNotFound) {
+			code = int(errorcode.ErrorCode_NotFound)
+		}
+		rt.RetCode = int64(code)
+		return &templateResponse{
+			Res: &types.Res{Ret: &types.Ret{
+				RetCode: code,
+				RetMsg:  err.Error(),
+			}},
+			TemplateID: templateID,
+		}
+	}
+	info, err := getTemplateInfoFn(r.Context(), resolvedTemplateID)
 	if err != nil {
 		code := int(errorcode.ErrorCode_MasterInternalError)
 		if errors.Is(err, templatecenter.ErrTemplateNotFound) {
@@ -232,7 +249,7 @@ func getTemplate(w http.ResponseWriter, r *http.Request, rt *CubeLog.RequestTrac
 	}
 	var createReq *types.CreateCubeSandboxReq
 	if includeRequest {
-		createReq, err = getTemplateRequestFn(r.Context(), templateID)
+		createReq, err = getTemplateRequestFn(r.Context(), resolvedTemplateID)
 		if err != nil {
 			code := int(errorcode.ErrorCode_MasterInternalError)
 			if errors.Is(err, templatecenter.ErrTemplateNotFound) {
@@ -302,6 +319,7 @@ func listTemplates(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			Version:      info.Version,
 			Status:       info.Status,
 			LastError:    info.LastError,
+			DisplayName:  info.DisplayName,
 			CreatedAt:    info.CreatedAt,
 			ImageInfo:    info.ImageInfo,
 			JobID:        info.JobID,

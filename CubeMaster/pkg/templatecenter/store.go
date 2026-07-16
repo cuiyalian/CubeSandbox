@@ -684,21 +684,34 @@ func refreshTemplateReplicaSummary(ctx context.Context, templateID string) error
 	return nil
 }
 
-func createDefinition(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string) error {
-	return createDefinitionTx(ctx, store.db.WithContext(ctx), templateID, storedReq, instanceType, version, definitionCreateOptions{})
-}
-
+// createDefinitionWithOptions wraps createDefinitionTx in a real DB transaction.
+// This is critical for alias correctness: the release-stale-alias UPDATE and the
+// new-row INSERT inside createDefinitionTx must be atomic (TOCTOU window
+// otherwise). The snapshot path (snapshot_ops.go) already wraps createDefinitionTx
+// in its own store.db.Transaction, so this wrapper only affects the template
+// (image/redo) paths.
 func createDefinitionWithOptions(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, opts definitionCreateOptions) error {
-	return createDefinitionTx(ctx, store.db.WithContext(ctx), templateID, storedReq, instanceType, version, opts)
+	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return createDefinitionTx(ctx, tx, templateID, storedReq, instanceType, version, opts)
+	})
 }
 
-func ensureTemplateDefinition(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string) (bool, error) {
+// createDefinition creates a definition without alias metadata. Convenience
+// wrapper around createDefinitionWithOptions for callers that don't set an
+// alias.
+func createDefinition(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string) error {
+	return createDefinitionWithOptions(ctx, templateID, storedReq, instanceType, version, definitionCreateOptions{})
+}
+
+// ensureTemplateDefinitionWithOptions checks whether a definition already exists
+// and creates one if missing, threading alias metadata (DisplayName) via opts.
+func ensureTemplateDefinitionWithOptions(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, opts definitionCreateOptions) (bool, error) {
 	if _, err := GetDefinition(ctx, templateID); err == nil {
 		return false, nil
 	} else if !errors.Is(err, ErrTemplateNotFound) {
 		return false, err
 	}
-	if err := createDefinition(ctx, templateID, storedReq, instanceType, version); err != nil {
+	if err := createDefinitionWithOptions(ctx, templateID, storedReq, instanceType, version, opts); err != nil {
 		return false, err
 	}
 	if cacheErr := setTemplateRequestCache(templateID, storedReq); cacheErr != nil {
@@ -884,6 +897,57 @@ func GetDefinition(ctx context.Context, templateID string) (*models.TemplateDefi
 		return nil, err
 	}
 	return def, nil
+}
+
+// GetTemplateByAlias looks up a non-deleted TEMPLATE definition by its
+// display_name (used as a stable alias). Returns ErrTemplateNotFound when no
+// template has the given alias.
+//
+// The query is scoped to kind = template to mirror the write-path invariant
+// (createDefinitionTx only reassigns aliases among template-kind rows, see
+// snapshot_ops.go): a snapshot carries its own informational display_name and
+// must never resolve through a template alias. Without this filter, First()
+// could return a snapshot sharing the alias and shadow the owning template,
+// resolving the alias to a snap-* id instead of the tpl-* owner.
+func GetTemplateByAlias(ctx context.Context, alias string) (*models.TemplateDefinition, error) {
+	if !isReady() {
+		return nil, ErrTemplateStoreNotInitialized
+	}
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return nil, ErrTemplateNotFound
+	}
+	def := &models.TemplateDefinition{}
+	err := store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
+		Where("kind = ? AND display_name = ? AND status <> ?", TemplateKindTemplate, alias, StatusDeleting).
+		First(def).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrTemplateNotFound
+		}
+		return nil, err
+	}
+	return def, nil
+}
+
+// ResolveTemplateIdentifier resolves an identifier that may be either a
+// template ID (tpl-.../snap-...) or a human-readable alias. If the identifier
+// already has a valid template ID prefix it is returned unchanged. Otherwise
+// it is treated as an alias and resolved to the underlying template ID.
+// Returns ("", nil) for an empty identifier.
+func ResolveTemplateIdentifier(ctx context.Context, identifier string) (string, error) {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" {
+		return "", nil
+	}
+	if hasValidTemplateIDPrefix(identifier) {
+		return identifier, nil
+	}
+	def, err := GetTemplateByAlias(ctx, identifier)
+	if err != nil {
+		return "", err
+	}
+	return def.TemplateID, nil
 }
 
 func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.CreateCubeSandboxReq, error) {

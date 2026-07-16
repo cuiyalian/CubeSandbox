@@ -91,7 +91,9 @@ impl ClusterService {
 }
 
 fn map_err(e: CubeMasterError) -> AppError {
-    if e.is_not_found() || e.is_endpoint_missing() {
+    if e.is_params_error() {
+        AppError::BadRequest(e.to_string())
+    } else if e.is_not_found() || e.is_endpoint_missing() {
         AppError::NotFound(e.to_string())
     } else {
         AppError::Internal(anyhow::anyhow!(e))

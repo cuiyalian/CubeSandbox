@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -142,7 +144,7 @@ func TestCreateTemplateUsesRequestedDistributionScope(t *testing.T) {
 	patches.ApplyFunc(normalizeStoredTemplateRequest, func(in *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		return in, nil
 	})
-	patches.ApplyFunc(createDefinition, func(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string) error {
+	patches.ApplyFunc(createDefinitionWithOptions, func(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, _ definitionCreateOptions) error {
 		return nil
 	})
 	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error {
@@ -256,5 +258,152 @@ func TestGetTemplateInfoPopulatesCreatedAtAndImageInfoFromDefinitionAndLatestJob
 	}
 	if info.ImageInfo != "docker.io/library/python:3.12@sha256:abcd" {
 		t.Fatalf("unexpected image_info: %q", info.ImageInfo)
+	}
+}
+
+// TestGetTemplateByAliasEmptyAliasReturnsNotFound verifies the empty-alias
+// fast path: an empty (or whitespace-only) alias short-circuits to
+// ErrTemplateNotFound without touching the database, because empty is never
+// a valid alias value (it is the "no alias" sentinel).
+func TestGetTemplateByAliasEmptyAliasReturnsNotFound(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	for _, alias := range []string{"", "   "} {
+		_, err := GetTemplateByAlias(context.Background(), alias)
+		if !errors.Is(err, ErrTemplateNotFound) {
+			t.Fatalf("GetTemplateByAlias(%q) error = %v, want ErrTemplateNotFound", alias, err)
+		}
+	}
+}
+
+// TestResolveTemplateIdentifierPassthrough verifies the non-DB code paths of
+// ResolveTemplateIdentifier: template-ID-prefixed identifiers (tpl-/snap-)
+// and the empty identifier are resolved purely from the string, with no
+// alias lookup.
+func TestResolveTemplateIdentifierPassthrough(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	tests := []struct {
+		name       string
+		identifier string
+		want       string
+	}{
+		{name: "tpl-prefix", identifier: "tpl-abc123", want: "tpl-abc123"},
+		{name: "snap-prefix", identifier: "snap-abc123", want: "snap-abc123"},
+		{name: "empty", identifier: "", want: ""},
+		{name: "whitespace-only", identifier: "  ", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveTemplateIdentifier(context.Background(), tc.identifier)
+			if err != nil {
+				t.Fatalf("ResolveTemplateIdentifier(%q) returned error: %v", tc.identifier, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolveTemplateIdentifier(%q) = %q, want %q", tc.identifier, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveTemplateIdentifierAliasLookup verifies the alias-resolution path:
+// a bare identifier (no tpl-/snap- prefix) is resolved through
+// GetTemplateByAlias. The DB call itself is stubbed via gomonkey so the test
+// exercises the routing logic, not gorm internals.
+func TestResolveTemplateIdentifierAliasLookup(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(GetTemplateByAlias, func(_ context.Context, alias string) (*models.TemplateDefinition, error) {
+		if alias == "my-alias" {
+			return &models.TemplateDefinition{TemplateID: "tpl-resolved"}, nil
+		}
+		return nil, ErrTemplateNotFound
+	})
+
+	got, err := ResolveTemplateIdentifier(context.Background(), "my-alias")
+	if err != nil {
+		t.Fatalf("ResolveTemplateIdentifier(\"my-alias\") returned error: %v", err)
+	}
+	if got != "tpl-resolved" {
+		t.Fatalf("ResolveTemplateIdentifier(\"my-alias\") = %q, want \"tpl-resolved\"", got)
+	}
+
+	// Not-found alias must propagate the error verbatim.
+	_, err = ResolveTemplateIdentifier(context.Background(), "missing-alias")
+	if !errors.Is(err, ErrTemplateNotFound) {
+		t.Fatalf("ResolveTemplateIdentifier(\"missing-alias\") error = %v, want ErrTemplateNotFound", err)
+	}
+}
+
+// TestGetTemplateByAliasFiltersByKindExcludesSnapshots is the regression test
+// for issue #584: a snapshot that shares a template's display_name (alias)
+// must never be returned by GetTemplateByAlias. The write path only ever
+// reassigns aliases among template-kind rows (createDefinitionTx in
+// snapshot_ops.go), so the read path mirrors that invariant by filtering
+// kind = template; otherwise First() could return the snapshot row and
+// resolve the alias to a snap-* id instead of the tpl-* owner.
+//
+// This package's unit tests stub the DB, and the repo has no in-memory DB
+// driver (no sqlite/sqlmock; dependencies are frozen). To still exercise the
+// REAL query GetTemplateByAlias builds, we run it against a DryRun gorm.DB:
+// SQL is generated but never executed, and in DryRun stmt.SQL/stmt.Vars stay
+// populated, so an after-query callback observes the exact WHERE predicate.
+// SkipInitializeWithVersion keeps Initialize from issuing SELECT VERSION()
+// (which would otherwise need a live MySQL). The captured SQL is therefore
+// exactly what the read path runs in production.
+func TestGetTemplateByAliasFiltersByKindExcludesSnapshots(t *testing.T) {
+	sqlDB, err := sql.Open("mysql", "root:root@tcp(127.0.0.1:3306)/unused?parseTime=true")
+	require.NoError(t, err)
+
+	dryRunDB, err := gorm.Open(mysql.New(mysql.Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	require.NoError(t, err)
+
+	// Capture the WHERE clause GetTemplateByAlias generates.
+	var capturedSQL string
+	var capturedVars []any
+	dryRunDB.Callback().Query().After("gorm:query").Register("capture_alias_query", func(tx *gorm.DB) {
+		capturedSQL = tx.Statement.SQL.String()
+		capturedVars = append(capturedVars, tx.Statement.Vars...)
+	})
+
+	oldDB := store.db
+	store.db = dryRunDB
+	t.Cleanup(func() { store.db = oldDB })
+
+	const alias = "shared-alias"
+	def, err := GetTemplateByAlias(context.Background(), alias)
+	require.NoError(t, err) // DryRun returns a zero-value def; the assertion target is the captured SQL.
+	require.NotNil(t, def)
+
+	// Regression: the WHERE clause must scope by kind so a snapshot sharing
+	// the alias cannot be returned. Before the fix this predicate was absent.
+	assert.Contains(t, capturedSQL, "kind = ?",
+		"GetTemplateByAlias must filter kind=? so a snapshot sharing the alias cannot shadow the owning template; got SQL: %s", capturedSQL)
+
+	// The kind column must bind to the template kind, mirroring the write-path
+	// invariant (kind = TemplateKindTemplate in createDefinitionTx).
+	kindBoundToTemplate := false
+	for _, v := range capturedVars {
+		if s, ok := v.(string); ok && s == TemplateKindTemplate {
+			kindBoundToTemplate = true
+		}
+	}
+	assert.True(t, kindBoundToTemplate,
+		"kind must bind to TemplateKindTemplate (%q); captured vars: %v", TemplateKindTemplate, capturedVars)
+
+	// The read path must never resolve an alias to a snapshot (snap-* id):
+	// the kind filter must not bind to the snapshot kind.
+	for _, v := range capturedVars {
+		if s, ok := v.(string); ok && s == TemplateKindSnapshot {
+			t.Fatalf("GetTemplateByAlias must never filter kind=snapshot; captured vars: %v", capturedVars)
+		}
 	}
 }
