@@ -154,6 +154,10 @@ impl Default for SandboxOnTimeout {
 pub struct SandboxVolumeMount {
     pub name: String,
     pub path: String,
+    #[serde(rename = "hostPath", skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+    #[serde(rename = "readOnly", skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 // ─── Sandbox — create request ──────────────────────────────────────────────

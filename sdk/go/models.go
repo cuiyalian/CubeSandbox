@@ -38,8 +38,10 @@ type SandboxInfo struct {
 }
 
 type VolumeMount struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	HostPath string `json:"hostPath,omitempty"`
+	ReadOnly *bool  `json:"readOnly,omitempty"`
 }
 
 type NetworkOptions struct {
