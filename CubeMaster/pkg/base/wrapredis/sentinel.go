@@ -63,6 +63,7 @@ func sentinelGetMaster(sentinelAddr, masterName, password string) (string, error
 	c, err := redis.Dial("tcp", sentinelAddr,
 		redis.DialConnectTimeout(dialTimeout),
 		redis.DialReadTimeout(dialTimeout),
+		redis.DialWriteTimeout(dialTimeout),
 	)
 	if err != nil {
 		return "", fmt.Errorf("dial sentinel %s: %w", sentinelAddr, err)

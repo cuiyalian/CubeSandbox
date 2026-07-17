@@ -21,6 +21,14 @@ type Config struct {
 	RedisAddr     string
 	RedisPassword string
 	RedisDB       int
+	// Sentinel mode: when RedisMasterName is set, RedisSentinelAddrs must be
+	// non-empty and go-redis FailoverClient is used instead of a fixed Addr.
+	RedisMasterName    string
+	RedisSentinelAddrs []string
+	// RedisSentinelPassword authenticates to sentinel instances. Leave empty
+	// when Sentinel has no requirepass; it is not the master password
+	// (RedisPassword still authenticates to the Redis master).
+	RedisSentinelPassword string
 
 	// CubeProxy admin endpoints to push to and pull from. Multiple endpoints
 	// are supported even though the recommended deployment is one sidecar
@@ -42,8 +50,8 @@ type Config struct {
 	DefaultIdleTimeout time.Duration
 
 	// Loop intervals.
-	StreamReadBlock  time.Duration // XREADGROUP BLOCK arg
-	LastActivePoll   time.Duration // GET /admin/last_active cadence
+	StreamReadBlock   time.Duration // XREADGROUP BLOCK arg
+	LastActivePoll    time.Duration // GET /admin/last_active cadence
 	IdleSweepInterval time.Duration // sweeper cadence
 	// BootstrapWarmup: after sidecar restart, wait this long before pausing
 	// any sandbox that was loaded via HGETALL bootstrap. Lets the
@@ -130,6 +138,15 @@ func Load() (*Config, error) {
 		} else {
 			c.RedisDB = n
 		}
+	}
+	if v := os.Getenv("CUBE_LCM_REDIS_MASTER_NAME"); v != "" {
+		c.RedisMasterName = v
+	}
+	if v := os.Getenv("CUBE_LCM_REDIS_SENTINEL_NODES"); v != "" {
+		c.RedisSentinelAddrs = splitAndTrim(v)
+	}
+	if v := os.Getenv("CUBE_LCM_REDIS_SENTINEL_PASSWORD"); v != "" {
+		c.RedisSentinelPassword = v
 	}
 	if v := os.Getenv("CUBE_LCM_PROXY_ADMIN_URLS"); v != "" {
 		c.CubeProxyAdminURLs = splitAndTrim(v)
@@ -223,7 +240,11 @@ func Load() (*Config, error) {
 // Validate returns an error if the config has any field combination that the
 // sidecar can't proceed with.
 func (c *Config) Validate() error {
-	if c.RedisAddr == "" {
+	if c.RedisMasterName != "" {
+		if len(c.RedisSentinelAddrs) == 0 {
+			return errors.New("redis sentinel addrs is empty when master name is set")
+		}
+	} else if c.RedisAddr == "" {
 		return errors.New("redis addr is empty")
 	}
 	if len(c.CubeProxyAdminURLs) == 0 {

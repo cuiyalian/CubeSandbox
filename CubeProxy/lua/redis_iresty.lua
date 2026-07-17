@@ -32,6 +32,110 @@ local mt = {
     __index = _M
 }
 
+local function trim(s)
+    return (s:gsub("^%s*(.-)%s*$", "%1"))
+end
+
+local function parse_sentinel_nodes(raw)
+    local out = {}
+    if not raw or raw == "" then
+        return out
+    end
+    for part in string.gmatch(raw, "[^,]+") do
+        part = trim(part)
+        if part ~= "" then
+            table.insert(out, part)
+        end
+    end
+    return out
+end
+
+local function split_host_port(addr, default_port)
+    local host, port = addr:match("^([^:]+):(%d+)$")
+    if host then
+        return host, tonumber(port)
+    end
+    return addr, default_port
+end
+
+-- Short TTL for the cached Sentinel master address. Kept small so a failover
+-- is observed within seconds even if the stale master stays reachable.
+local SENTINEL_MASTER_TTL = 15
+
+local function sentinel_master_cache_key(self)
+    return (self.redis_master_name or "") .. "@" .. (self.redis_sentinel_nodes or "")
+end
+
+local function get_cached_master(self)
+    local dict = ngx.shared.redis_sentinel_master
+    if not dict then
+        return nil
+    end
+    local val = dict:get(sentinel_master_cache_key(self))
+    if not val then
+        return nil
+    end
+    local ip, port = val:match("^(.+):(%d+)$")
+    if ip then
+        return ip, tonumber(port)
+    end
+    return nil
+end
+
+local function set_cached_master(self, ip, port)
+    local dict = ngx.shared.redis_sentinel_master
+    if dict then
+        dict:set(sentinel_master_cache_key(self), ip .. ":" .. port, SENTINEL_MASTER_TTL)
+    end
+end
+
+local function clear_cached_master(self)
+    local dict = ngx.shared.redis_sentinel_master
+    if dict then
+        dict:delete(sentinel_master_cache_key(self))
+    end
+end
+
+-- 每次连接前通过 Sentinel 查询当前 master, 适配 failover.
+local function resolve_master_via_sentinel(self)
+    local sentinels = parse_sentinel_nodes(self.redis_sentinel_nodes)
+    if #sentinels == 0 then
+        return nil, nil, "redis_sentinel_nodes is empty"
+    end
+
+    -- Do not fall back to redis_pd: many deployments only set requirepass on
+    -- the Redis master, while Sentinel has no AUTH configured.
+    local sentinel_pd = self.redis_sentinel_pd
+
+    local last_err
+    for _, sentinel_addr in ipairs(sentinels) do
+        local host, port = split_host_port(sentinel_addr, 26379)
+        local redis = redis_c:new()
+        redis:set_timeout(self.timeout)
+        local ok, err = redis:connect(host, port)
+        if ok then
+            if sentinel_pd and sentinel_pd ~= "" then
+                local auth_ok, auth_err = redis:auth(sentinel_pd)
+                if not auth_ok then
+                    redis:close()
+                    last_err = auth_err
+                    goto continue
+                end
+            end
+            local res, qerr = redis:sentinel("get-master-addr-by-name", self.redis_master_name)
+            redis:close()
+            if res and type(res) == "table" and res[1] and res[2] then
+                return res[1], tonumber(res[2])
+            end
+            last_err = qerr or "bad sentinel reply"
+        else
+            last_err = err
+        end
+        ::continue::
+    end
+    return nil, nil, last_err or "sentinel lookup failed"
+end
+
 local function is_redis_null(res)
     if type(res) == "table" then
         for k, v in pairs(res) do
@@ -51,6 +155,31 @@ end
 
 function _M.connect_mod(self, redis)
     redis:set_timeout(self.timeout)
+    if self.redis_master_name and self.redis_master_name ~= "" then
+        -- Fast path: reuse the cached master address to avoid a Sentinel probe
+        -- on every command. On a failed connect (likely a failover) drop the
+        -- cache entry and fall through to a fresh Sentinel lookup.
+        local cip, cport = get_cached_master(self)
+        if cip then
+            local ok = redis:connect(cip, cport)
+            if ok then
+                return ok
+            end
+            clear_cached_master(self)
+        end
+        local ip, port, err = resolve_master_via_sentinel(self)
+        if not ip then
+            return nil, err
+        end
+        -- Cache only after connect succeeds so a transient failure does not
+        -- leave a stale address that forces an extra failed connect cycle.
+        local ok, cerr = redis:connect(ip, port)
+        if not ok then
+            return nil, cerr
+        end
+        set_cached_master(self, ip, port)
+        return ok
+    end
     return redis:connect(self.redis_ip, self.redis_port)
 end
 
@@ -207,6 +336,9 @@ for i = 1, #commands do
 end
 
 function _M.get_redis_address(self)
+    if self.redis_master_name and self.redis_master_name ~= "" then
+        return string.format("sentinel:%s(%s)", self.redis_master_name, self.redis_sentinel_nodes or "")
+    end
     return string.format("%s:%d", self.redis_ip, self.redis_port)
 end
 
@@ -220,6 +352,9 @@ function _M.new(self, opts)
         redis_ip = opts.redis_ip or "",
         redis_port = opts.redis_port or 0,
         redis_pd = opts.redis_pd or "",
+        redis_master_name = opts.redis_master_name or "",
+        redis_sentinel_nodes = opts.redis_sentinel_nodes or "",
+        redis_sentinel_pd = opts.redis_sentinel_pd or "",
         _reqs = nil
     }, mt)
 end

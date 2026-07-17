@@ -27,8 +27,8 @@ type RedisWrap struct {
 }
 
 const (
-	redisPoolKey  = "redis"
-	dialTimeout   = 5 * time.Second
+	redisPoolKey = "redis"
+	dialTimeout  = 5 * time.Second
 )
 
 var (
@@ -119,6 +119,10 @@ func (r *RedisWrap) Dial() (c redis.Conn, err error) {
 	for i := 0; i < 10; i++ {
 		addr, resolveErr := resolveRedisAddr(r.redisConf)
 		if resolveErr != nil {
+			// Fail fast on resolution errors: in Sentinel mode
+			// lookupSentinelMaster already retries across every sentinel, so a
+			// failure here means all sentinels are unreachable. Retrying the
+			// outer loop would only repeat the same exhausted probe.
 			return nil, resolveErr
 		}
 		c, err = newConn(addr, r.redisConf.Password, r.redisConf.DbNo)

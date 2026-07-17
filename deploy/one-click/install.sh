@@ -77,6 +77,9 @@ init_external_dep_defaults() {
   CUBE_EXTERNAL_REDIS_HOST="${CUBE_EXTERNAL_REDIS_HOST:-}"
   CUBE_EXTERNAL_REDIS_PORT="${CUBE_EXTERNAL_REDIS_PORT:-6379}"
   CUBE_EXTERNAL_REDIS_PASSWORD="${CUBE_EXTERNAL_REDIS_PASSWORD:-ceuhvu123}"
+  CUBE_EXTERNAL_REDIS_MASTER_NAME="${CUBE_EXTERNAL_REDIS_MASTER_NAME:-}"
+  CUBE_EXTERNAL_REDIS_SENTINEL_NODES="${CUBE_EXTERNAL_REDIS_SENTINEL_NODES:-}"
+  CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD="${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD:-}"
 }
 
 # Guard against shipping the example/default credentials to a real external
@@ -91,6 +94,17 @@ warn_default_external_credentials() {
   if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" && "${CUBE_EXTERNAL_REDIS_PASSWORD}" == "ceuhvu123" ]]; then
     log "WARNING: external Redis (${CUBE_EXTERNAL_REDIS_HOST}) configured with the default password 'ceuhvu123'."
     log "WARNING: set CUBE_EXTERNAL_REDIS_PASSWORD to a strong value in your .env before exposing this deployment."
+  fi
+  if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" && "${CUBE_EXTERNAL_REDIS_PASSWORD}" == "ceuhvu123" ]]; then
+    log "WARNING: external Redis Sentinel (${CUBE_EXTERNAL_REDIS_MASTER_NAME}) configured with the default password 'ceuhvu123'."
+    log "WARNING: set CUBE_EXTERNAL_REDIS_PASSWORD to a strong value in your .env before exposing this deployment."
+  fi
+  # Same password for Sentinel and master is a valid shared-secret setup.
+  # Only remind when Sentinel has no requirepass and the env can be left empty.
+  if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" && -n "${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}" \
+      && "${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}" == "${CUBE_EXTERNAL_REDIS_PASSWORD}" ]]; then
+    log "INFO: CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD equals master password (valid if intentional)."
+    log "INFO: if Sentinel has no requirepass, leave CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD empty."
   fi
 }
 
@@ -326,7 +340,7 @@ patch_cubemaster_external_deps() {
   local cfg="${PKG_ROOT}/CubeMaster/conf.yaml"
 
   # Validate once up front; both branches patch the same file.
-  if [[ -z "${CUBE_EXTERNAL_MYSQL_HOST}" && -z "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
+  if [[ -z "${CUBE_EXTERNAL_MYSQL_HOST}" && -z "${CUBE_EXTERNAL_REDIS_HOST}" && -z "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
     return 0
   fi
   ensure_file "${cfg}"
@@ -355,7 +369,32 @@ patch_cubemaster_external_deps() {
       "${cfg}"
   fi
 
-  if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
+  if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
+    [[ -n "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}" ]] \
+      || die "CUBE_EXTERNAL_REDIS_SENTINEL_NODES is required when CUBE_EXTERNAL_REDIS_MASTER_NAME is set"
+    log "patching conf.yaml for external Redis Sentinel: master=${CUBE_EXTERNAL_REDIS_MASTER_NAME} sentinels=${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}"
+    local redis_master_esc redis_sentinel_esc redis_pwd_esc redis_sentinel_pwd_esc
+    redis_master_esc="$(escape_sed "${CUBE_EXTERNAL_REDIS_MASTER_NAME}")"
+    redis_sentinel_esc="$(escape_sed "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}")"
+    redis_pwd_esc="$(escape_sed "${CUBE_EXTERNAL_REDIS_PASSWORD}")"
+    redis_sentinel_pwd_esc="$(escape_sed "${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}")"
+    sed -i \
+      -e "s|nodes: \".*\"|nodes: \"\"|" \
+      -e "s|password: \".*\"|password: \"${redis_pwd_esc}\"|" \
+      "${cfg}"
+    if grep -q 'master_name:' "${cfg}"; then
+      sed -i \
+        -e "s|master_name: \".*\"|master_name: \"${redis_master_esc}\"|" \
+        -e "s|sentinel_nodes: \".*\"|sentinel_nodes: \"${redis_sentinel_esc}\"|" \
+        -e "s|sentinel_password: \".*\"|sentinel_password: \"${redis_sentinel_pwd_esc}\"|" \
+        "${cfg}"
+    else
+      sed -i "/^  nodes:/a\\
+  master_name: \"${redis_master_esc}\"\\
+  sentinel_nodes: \"${redis_sentinel_esc}\"\\
+  sentinel_password: \"${redis_sentinel_pwd_esc}\"" "${cfg}"
+    fi
+  elif [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
     log "patching conf.yaml for external Redis: ${CUBE_EXTERNAL_REDIS_HOST}:${CUBE_EXTERNAL_REDIS_PORT}"
     local redis_nodes_esc redis_pwd_esc
     redis_nodes_esc="$(escape_sed "${CUBE_EXTERNAL_REDIS_HOST}:${CUBE_EXTERNAL_REDIS_PORT}")"
@@ -417,7 +456,106 @@ EOF
     fi
   fi
 
-  if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
+  if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
+    [[ -n "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}" ]] \
+      || die "CUBE_EXTERNAL_REDIS_SENTINEL_NODES is required when CUBE_EXTERNAL_REDIS_MASTER_NAME is set"
+    if command -v redis-cli >/dev/null 2>&1; then
+      log "checking connectivity to external Redis Sentinel master=${CUBE_EXTERNAL_REDIS_MASTER_NAME} sentinels=${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}"
+      local redis_help_output
+      local redis_timeout_args=()
+      local use_timeout_wrapper=0
+      redis_help_output="$(redis_cli_help_output)"
+      if redis_cli_help_supports_flag "${redis_help_output}" "--connect-timeout"; then
+        redis_timeout_args+=(--connect-timeout "${connect_timeout}")
+      fi
+      if redis_cli_help_supports_flag "${redis_help_output}" "--timeout"; then
+        redis_timeout_args+=(--timeout "${connect_timeout}")
+      fi
+      if command -v timeout >/dev/null 2>&1; then
+        use_timeout_wrapper=1
+      fi
+
+      # Do not fall back to the Redis master password: many deployments only
+      # set requirepass on the master, while Sentinel has no AUTH.
+      local sentinel_pd="${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}"
+
+      local master_host="" master_port=""
+      local sentinel_addr sentinel_host sentinel_port
+      IFS=',' read -ra _sentinel_list <<< "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}"
+      for sentinel_addr in "${_sentinel_list[@]}"; do
+        sentinel_addr="${sentinel_addr//[[:space:]]/}"
+        [[ -n "${sentinel_addr}" ]] || continue
+        sentinel_host="${sentinel_addr%:*}"
+        sentinel_port="${sentinel_addr##*:}"
+        if [[ "${sentinel_port}" == "${sentinel_addr}" ]]; then
+          sentinel_port=26379
+        fi
+        local sentinel_base_cmd=(
+          redis-cli
+          -h "${sentinel_host}"
+          -p "${sentinel_port}"
+          "${redis_timeout_args[@]}"
+        )
+        if [[ -n "${sentinel_pd}" ]]; then
+          local auth_reply
+          auth_reply="$(printf '%s' "${sentinel_pd}" | run_redis_preflight_cmd \
+            "${use_timeout_wrapper}" \
+            "${connect_timeout}" \
+            "${sentinel_base_cmd[@]}" \
+            --no-auth-warning \
+            -x AUTH 2>&1 || true)"
+          if [[ "${auth_reply}" != "OK" ]]; then
+            continue
+          fi
+        fi
+        local lookup_reply
+        lookup_reply="$(run_redis_preflight_cmd \
+          "${use_timeout_wrapper}" \
+          "${connect_timeout}" \
+          "${sentinel_base_cmd[@]}" \
+          SENTINEL get-master-addr-by-name "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" 2>/dev/null || true)"
+        master_host="$(printf '%s\n' "${lookup_reply}" | sed -n '1p')"
+        master_port="$(printf '%s\n' "${lookup_reply}" | sed -n '2p')"
+        if [[ -n "${master_host}" && -n "${master_port}" ]]; then
+          break
+        fi
+      done
+      if [[ -z "${master_host}" || -z "${master_port}" ]]; then
+        die "cannot resolve Redis master ${CUBE_EXTERNAL_REDIS_MASTER_NAME} via Sentinel nodes ${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}.
+  Verify CUBE_EXTERNAL_REDIS_MASTER_NAME / _SENTINEL_NODES / _SENTINEL_PASSWORD and that at least one sentinel is reachable."
+      fi
+
+      local master_base_cmd=(
+        redis-cli
+        -h "${master_host}"
+        -p "${master_port}"
+        "${redis_timeout_args[@]}"
+      )
+      if [[ -n "${CUBE_EXTERNAL_REDIS_PASSWORD}" ]]; then
+        local redis_reply
+        redis_reply="$(printf '%s' "${CUBE_EXTERNAL_REDIS_PASSWORD}" | run_redis_preflight_cmd \
+          "${use_timeout_wrapper}" \
+          "${connect_timeout}" \
+          "${master_base_cmd[@]}" \
+          --no-auth-warning \
+          -x AUTH 2>&1 || true)"
+        if [[ "${redis_reply}" != "OK" ]]; then
+          die "external Redis master ${master_host}:${master_port} (via Sentinel) rejected the configured password (AUTH replied: ${redis_reply:-<no response>}).
+  Verify CUBE_EXTERNAL_REDIS_PASSWORD and that the master is reachable from this host."
+        fi
+      else
+        local redis_pong
+        redis_pong="$(run_redis_preflight_cmd "${use_timeout_wrapper}" "${connect_timeout}" "${master_base_cmd[@]}" ping 2>/dev/null || true)"
+        if [[ "${redis_pong}" != "PONG" ]]; then
+          die "cannot reach external Redis master ${master_host}:${master_port} (via Sentinel) (PING did not return PONG).
+  Verify Sentinel configuration and that the master is reachable from this host."
+        fi
+      fi
+      log "external Redis Sentinel connectivity OK (master=${master_host}:${master_port})"
+    else
+      log "redis-cli not found; skipping external Redis Sentinel connectivity preflight"
+    fi
+  elif [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
     if command -v redis-cli >/dev/null 2>&1; then
       log "checking connectivity to external Redis ${CUBE_EXTERNAL_REDIS_HOST}:${CUBE_EXTERNAL_REDIS_PORT}"
       local redis_help_output
@@ -916,8 +1054,12 @@ mask_external_dep_services() {
     systemctl unmask cube-sandbox-mysql.service >/dev/null 2>&1 || true
   fi
 
-  if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
-    log "masking local Redis service (external Redis at ${CUBE_EXTERNAL_REDIS_HOST} in use)"
+  if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" || -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
+    if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
+      log "masking local Redis service (external Redis Sentinel master=${CUBE_EXTERNAL_REDIS_MASTER_NAME} in use)"
+    else
+      log "masking local Redis service (external Redis at ${CUBE_EXTERNAL_REDIS_HOST} in use)"
+    fi
     mask_local_dep_service cube-sandbox-redis.service
   else
     systemctl unmask cube-sandbox-redis.service >/dev/null 2>&1 || true
@@ -1178,13 +1320,34 @@ fi
 
 # Persist external Redis config. cube-proxy reads CUBE_PROXY_REDIS_* from the
 # env file when rendering global.conf (CubeMaster reads the patched conf.yaml).
-if [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
+# When switching modes, remove the opposite-mode keys so stale sentinel/host
+# values cannot keep the previous mode alive via ":-" fallbacks.
+if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_MASTER_NAME" "${CUBE_EXTERNAL_REDIS_MASTER_NAME}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_SENTINEL_NODES" "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_PASSWORD" "${CUBE_EXTERNAL_REDIS_PASSWORD}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD" "${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_MASTER_NAME" "${CUBE_EXTERNAL_REDIS_MASTER_NAME}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_SENTINEL_NODES" "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_PASSWORD" "${CUBE_EXTERNAL_REDIS_PASSWORD}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_SENTINEL_PASSWORD" "${CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD}"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_HOST"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_PORT"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_IP"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_PORT"
+elif [[ -n "${CUBE_EXTERNAL_REDIS_HOST}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_HOST" "${CUBE_EXTERNAL_REDIS_HOST}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_PORT" "${CUBE_EXTERNAL_REDIS_PORT}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_PASSWORD" "${CUBE_EXTERNAL_REDIS_PASSWORD}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_IP" "${CUBE_EXTERNAL_REDIS_HOST}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_PORT" "${CUBE_EXTERNAL_REDIS_PORT}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_PASSWORD" "${CUBE_EXTERNAL_REDIS_PASSWORD}"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_MASTER_NAME"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_SENTINEL_NODES"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EXTERNAL_REDIS_SENTINEL_PASSWORD"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_MASTER_NAME"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_SENTINEL_NODES"
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_REDIS_SENTINEL_PASSWORD"
 fi
 
 chmod +x "${INSTALL_PREFIX}/network-agent/bin/"*
