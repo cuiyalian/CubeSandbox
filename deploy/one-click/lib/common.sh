@@ -323,7 +323,8 @@ ensure_file() {
 # Escape a string so it can be used safely as the replacement text in a sed
 # `s|...|...|` expression. Escapes the delimiter '|', backslashes, '&' (the
 # whole-match reference) and '"'. Mirrors the escape_sed helper in
-# up-support.sh, which escapes for the '/' delimiter instead.
+# scripts/one-click/common.sh (and its scripts/systemd/common.sh copy), which
+# defaults to the '/' delimiter instead.
 #
 # The '"' is escaped because the only caller (patch_cubemaster_external_deps in
 # install.sh) embeds the result inside double-quoted sed replacement strings
@@ -589,7 +590,7 @@ upsert_env_kv() {
   # the start, closing the race window between creation and the chmod below.
   # The atomic `mv` later replaces the target's inode with this temp file, so a
   # permissive umask (e.g. 0022 -> 0644, or 0000 -> 0666) would otherwise leak
-  # every persisted secret (DATABASE_URL, CUBE_EXTERNAL_*_PASSWORD, ...) to other
+  # every persisted secret (DATABASE_URL, CUBE_SANDBOX_*_PASSWORD, ...) to other
   # local users -- briefly here and permanently in env_file. Mirrors the pattern
   # in install.sh's check_external_deps_preflight and up-with-deps.sh.
   local old_umask
@@ -620,6 +621,67 @@ upsert_env_kv() {
   if [[ "${replaced}" != "true" ]]; then
     printf '%s=%s\n' "${key}" "${rendered_value}" >> "${tmp_file}"
   fi
+
+  mv -f "${tmp_file}" "${env_file}"
+}
+
+# remove_env_kv: delete every active `KEY=...` line for one or more KEYs from
+# env_file in a SINGLE atomic rewrite. Used to strip deprecated/migrated keys
+# (e.g. the legacy CUBE_EXTERNAL_* set) so a stale external address/password
+# cannot linger in the runtime env after migration. Passing all keys at once
+# avoids N separate read-rewrite-mv cycles over the same file, which is costly
+# on burstable/low-IOPS storage. Preserves the file mode via the same
+# umask-tightened atomic rewrite as upsert_env_kv. A no-op when the file is
+# absent, no keys are given, or none of the keys are present.
+#
+#   remove_env_kv ENV_FILE KEY [KEY...]
+#
+# Matching normalizes each line before comparing: a trailing CR (from a
+# CRLF-formatted file) is stripped and leading whitespace is ignored, so an
+# indented or CRLF-carrying legacy line is deleted rather than silently kept.
+# Surviving lines are written back CR-stripped so the file ends up with
+# consistent LF line endings.
+remove_env_kv() {
+  local env_file="$1"
+  shift
+  local -a keys=("$@")
+  local tmp_file old_umask key
+
+  [[ ${#keys[@]} -gt 0 ]] || return 0
+  [[ -f "${env_file}" ]] || return 0
+  # Fast-path guard: only rewrite when at least one key is literally present
+  # (grep -F, so a regex-special key still matches its own literal prefix). -F
+  # drops the '^' anchor, so a mid-line substring can trigger a rewrite that
+  # deletes nothing -- harmless (the loop is the authoritative deleter).
+  local present=false
+  for key in "${keys[@]}"; do
+    if grep -qF -- "${key}=" "${env_file}" 2>/dev/null; then
+      present=true
+      break
+    fi
+  done
+  [[ "${present}" == "true" ]] || return 0
+
+  old_umask="$(umask)"
+  umask 077
+  tmp_file="$(mktemp "${env_file}.XXXXXX")"
+  umask "${old_umask}"
+  chmod 600 "${tmp_file}"
+
+  local line trimmed matched
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"                       # normalize CRLF -> LF
+    trimmed="${line#"${line%%[![:space:]]*}"}" # drop leading whitespace
+    matched=false
+    for key in "${keys[@]}"; do
+      if [[ "${trimmed}" == "${key}="* ]]; then
+        matched=true
+        break
+      fi
+    done
+    [[ "${matched}" == "true" ]] && continue
+    printf '%s\n' "${line}" >> "${tmp_file}"
+  done < "${env_file}"
 
   mv -f "${tmp_file}" "${env_file}"
 }
@@ -892,6 +954,112 @@ read_env_key() {
   sed -n "/^${key}=/{s/^${key}=//;p;q;}" "${file}" 2>/dev/null || true
 }
 
+# persist_unified_dep_config: freeze the resolved MySQL/Redis config into the
+# runtime env file so every systemd unit / helper uses the same endpoint.
+#
+#   persist_unified_dep_config RUNTIME_ENV_FILE OPERATOR_ENV_FILE
+#
+# The CUBE_SANDBOX_{MYSQL,REDIS}_* variables must already be resolved in the
+# environment (defaults filled, legacy aliases mapped). OPERATOR_ENV_FILE is the
+# operator's .env, consulted only for an explicit DATABASE_URL override in
+# EXTERNAL mysql mode (see the DATABASE_URL block below); pass "" when absent.
+#
+# The resolved MANAGED decision is frozen as a concrete 0/1: a loopback external
+# service (HOST=127.0.0.1 + MANAGED=0) would otherwise persist only HOST and
+# later scripts (postcheck/quickcheck) would recompute MANAGED=auto -> managed
+# and health-check a container that was never started.
+persist_unified_dep_config() {
+  local runtime_env_file="$1"
+  local operator_env_file="$2"
+
+  if mysql_is_external; then
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_HOST" "${CUBE_SANDBOX_MYSQL_HOST}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_PORT" "${CUBE_SANDBOX_MYSQL_PORT}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_USER" "${CUBE_SANDBOX_MYSQL_USER}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_PASSWORD" "${CUBE_SANDBOX_MYSQL_PASSWORD}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_DB" "${CUBE_SANDBOX_MYSQL_DB}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_MANAGED" "0"
+  else
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_MYSQL_MANAGED" "1"
+  fi
+
+  # DATABASE_URL points CubeAPI at the database.
+  #
+  # Managed (bundled) mode ALWAYS reassembles DATABASE_URL from the unified
+  # CUBE_SANDBOX_MYSQL_* vars and ignores any explicit operator DATABASE_URL.
+  # This is deliberate and matches the pre-unification behaviour: the bundled
+  # container is created with the CUBE_SANDBOX_MYSQL_* credentials, so an explicit
+  # DATABASE_URL (which for years shipped as an *active* default line in
+  # env.example, `mysql://cube:cube_pass@127.0.0.1:3306/cube_mvp`) must NOT be
+  # allowed to win -- an operator who customised CUBE_SANDBOX_MYSQL_PASSWORD but
+  # left that stale default line would otherwise point CubeAPI at the wrong
+  # password while the container/CubeMaster use the custom one.
+  #
+  # External mode honours an explicit operator DATABASE_URL so a fully custom DSN
+  # (extra params, a non-mysql scheme, ...) can be supplied; otherwise it is
+  # assembled from the unified vars. Read the operator's .env directly so a
+  # previously auto-generated value (carried in the upgrade merge / runtime env)
+  # is still refreshed from current settings.
+  local explicit_database_url=""
+  if mysql_is_external && [[ -n "${operator_env_file}" && -f "${operator_env_file}" ]]; then
+    explicit_database_url="$(read_env_key "${operator_env_file}" DATABASE_URL)"
+  fi
+  if [[ -n "${explicit_database_url}" ]]; then
+    upsert_env_kv "${runtime_env_file}" "DATABASE_URL" "${explicit_database_url}"
+  else
+    # Percent-encode every component so URL metacharacters (@ : / # %) cannot
+    # corrupt the connection string. In managed mode the bundled container always
+    # publishes on 127.0.0.1 (the compose template hardcodes the loopback bind)
+    # and conf.yaml is left at its 127.0.0.1 default (patch_cubemaster_external_deps
+    # only runs for external deps), so the DATABASE_URL host must be 127.0.0.1 too
+    # -- pinning it keeps CubeAPI and CubeMaster consistent even when *_HOST is a
+    # non-127.0.0.1 loopback literal (e.g. 127.0.0.2). Only an external dep uses
+    # the configured host verbatim.
+    local database_url_host_src="127.0.0.1"
+    mysql_is_external && database_url_host_src="${CUBE_SANDBOX_MYSQL_HOST}"
+    local database_url_user database_url_pass database_url_host
+    local database_url_port database_url_db
+    database_url_user="$(urlencode "${CUBE_SANDBOX_MYSQL_USER}")"
+    database_url_pass="$(urlencode "${CUBE_SANDBOX_MYSQL_PASSWORD}")"
+    database_url_host="$(urlencode "${database_url_host_src}")"
+    database_url_port="$(urlencode "${CUBE_SANDBOX_MYSQL_PORT}")"
+    database_url_db="$(urlencode "${CUBE_SANDBOX_MYSQL_DB}")"
+    upsert_env_kv "${runtime_env_file}" "DATABASE_URL" "mysql://${database_url_user}:${database_url_pass}@${database_url_host}:${database_url_port}/${database_url_db}"
+  fi
+
+  # Persist the unified Redis config. cube-proxy reads CUBE_PROXY_REDIS_* from the
+  # env file when rendering global.conf (CubeMaster reads the patched conf.yaml).
+  # As with MySQL, freeze the resolved MANAGED decision so later runtime scripts
+  # do not recompute auto differently for a loopback external service.
+  if redis_is_external; then
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_REDIS_HOST" "${CUBE_SANDBOX_REDIS_HOST}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_REDIS_PORT" "${CUBE_SANDBOX_REDIS_PORT}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_REDIS_PASSWORD" "${CUBE_SANDBOX_REDIS_PASSWORD}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_PROXY_REDIS_IP" "${CUBE_SANDBOX_REDIS_HOST}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_PROXY_REDIS_PORT" "${CUBE_SANDBOX_REDIS_PORT}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_PROXY_REDIS_PASSWORD" "${CUBE_SANDBOX_REDIS_PASSWORD}"
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_REDIS_MANAGED" "0"
+  else
+    upsert_env_kv "${runtime_env_file}" "CUBE_SANDBOX_REDIS_MANAGED" "1"
+  fi
+
+  # Strip any lingering pre-unification CUBE_EXTERNAL_* keys from the runtime
+  # env. On upgrade the merge already drops them, but a fresh install seeded from
+  # an operator .env that still carries CUBE_EXTERNAL_* would otherwise persist a
+  # stale (now-migrated) external address/password on disk. Their values have
+  # already been folded into the CUBE_SANDBOX_* vars written above.
+  # Legacy key list is shared with apply_deprecated_external_aliases via the
+  # canonical ONE_CLICK_LEGACY_EXTERNAL_ALIAS_PAIRS array (validation.sh); take
+  # the "old" half of each old:new pair so the two paths never diverge. Collect
+  # them all and strip in one atomic rewrite instead of one rewrite per key.
+  local alias_pair
+  local -a legacy_keys=()
+  for alias_pair in "${ONE_CLICK_LEGACY_EXTERNAL_ALIAS_PAIRS[@]}"; do
+    legacy_keys+=("${alias_pair%%:*}")
+  done
+  remove_env_kv "${runtime_env_file}" "${legacy_keys[@]}"
+}
+
 # read_version_field: read `field=value` from a VERSION.txt-style file.
 read_version_field() {
   local file="$1"
@@ -996,6 +1164,18 @@ DEPRECATED_KEYS = {
     # the old local-build knobs must not linger as kept-extra after upgrade.
     "CUBE_PROXY_IMAGE_TAG",
     "CUBE_PROXY_BASE_IMAGE",
+    # Pre-unification external-endpoint variables. Their values are migrated
+    # authoritatively onto the unified CUBE_SANDBOX_* set below, then the legacy
+    # keys are dropped so a stale external address/password cannot linger in the
+    # runtime env (and get re-applied on a later pass).
+    "CUBE_EXTERNAL_MYSQL_HOST",
+    "CUBE_EXTERNAL_MYSQL_PORT",
+    "CUBE_EXTERNAL_MYSQL_USER",
+    "CUBE_EXTERNAL_MYSQL_PASSWORD",
+    "CUBE_EXTERNAL_MYSQL_DB",
+    "CUBE_EXTERNAL_REDIS_HOST",
+    "CUBE_EXTERNAL_REDIS_PORT",
+    "CUBE_EXTERNAL_REDIS_PASSWORD",
 }
 
 LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS = {
@@ -1024,6 +1204,52 @@ new_overrides = parse(new_dotenv) if new_dotenv else {}
 has_baseline = bool(old_baseline_vals)
 
 added = []
+migrated_external = []
+
+# Authoritatively migrate the pre-unification CUBE_EXTERNAL_* endpoint config
+# onto the unified CUBE_SANDBOX_* set BEFORE the template loop below consumes
+# old_values. On older installs the real external MySQL/Redis address and
+# password lived on CUBE_EXTERNAL_*, while CUBE_SANDBOX_* only ever held the
+# bundled loopback defaults (127.0.0.1 / cube_pass / ceuhvu123) carried over
+# verbatim. If we did not migrate here, the template loop would keep those
+# bundled defaults and persist_unified_dep_config would then rewrite
+# DATABASE_URL / CUBE_PROXY_REDIS_* to point at 127.0.0.1 with the default
+# password -- silently clobbering the operator's real external connection. The
+# legacy value therefore WINS unconditionally (overwrites CUBE_SANDBOX_*); the
+# legacy keys themselves are in DEPRECATED_KEYS and get dropped from the output.
+#
+# KEEP IN SYNC with ONE_CLICK_LEGACY_EXTERNAL_ALIAS_PAIRS in
+# scripts/common/validation.sh -- that shell array is the canonical definition of
+# the old->new pairs (consumed by the live-env migration and the runtime-env strip
+# loop). If a legacy key is added/removed there, mirror it here.
+EXTERNAL_ALIAS_MAP = (
+    ("CUBE_EXTERNAL_MYSQL_HOST", "CUBE_SANDBOX_MYSQL_HOST"),
+    ("CUBE_EXTERNAL_MYSQL_PORT", "CUBE_SANDBOX_MYSQL_PORT"),
+    ("CUBE_EXTERNAL_MYSQL_USER", "CUBE_SANDBOX_MYSQL_USER"),
+    ("CUBE_EXTERNAL_MYSQL_PASSWORD", "CUBE_SANDBOX_MYSQL_PASSWORD"),
+    ("CUBE_EXTERNAL_MYSQL_DB", "CUBE_SANDBOX_MYSQL_DB"),
+    ("CUBE_EXTERNAL_REDIS_HOST", "CUBE_SANDBOX_REDIS_HOST"),
+    ("CUBE_EXTERNAL_REDIS_PORT", "CUBE_SANDBOX_REDIS_PORT"),
+    ("CUBE_EXTERNAL_REDIS_PASSWORD", "CUBE_SANDBOX_REDIS_PASSWORD"),
+)
+for legacy_key, new_key in EXTERNAL_ALIAS_MAP:
+    legacy_val = old_values.get(legacy_key)
+    if legacy_val is None or legacy_val == "":
+        continue
+    if old_values.get(new_key) != legacy_val:
+        migrated_external.append((legacy_key, legacy_val, "%s=%s" % (new_key, legacy_val)))
+    old_values[new_key] = legacy_val
+
+# Preserve legacy semantics: under the old scheme any non-empty legacy *_HOST
+# meant "external", even a loopback address. Freeze *_MANAGED=0 so the migrated
+# config keeps connecting to the external service instead of flipping to the
+# bundled container -- but only when the operator did not pin *_MANAGED
+# explicitly in the old runtime.
+if old_values.get("CUBE_EXTERNAL_MYSQL_HOST") and not old_values.get("CUBE_SANDBOX_MYSQL_MANAGED"):
+    old_values["CUBE_SANDBOX_MYSQL_MANAGED"] = "0"
+if old_values.get("CUBE_EXTERNAL_REDIS_HOST") and not old_values.get("CUBE_SANDBOX_REDIS_MANAGED"):
+    old_values["CUBE_SANDBOX_REDIS_MANAGED"] = "0"
+
 updated_default = []
 preserved = []
 explicit = []
@@ -1125,6 +1351,11 @@ for k, v in preserved:
 report.append("[migrated-legacy] legacy defaults rewritten to new fixed defaults: %d" % len(migrated_legacy))
 for k, ov, nv in migrated_legacy:
     report.append("  ^ %s: %s -> %s" % (k, redact(k, ov), redact(k, nv)))
+report.append("[migrated-external] legacy CUBE_EXTERNAL_* authoritatively migrated to unified vars: %d" % len(migrated_external))
+for k, ov, nv in migrated_external:
+    # nv is "NEW_KEY=value"; redact against the *new* key name so secrets stay hidden.
+    nv_key = nv.split("=", 1)[0]
+    report.append("  @ %s: %s -> %s" % (k, redact(k, ov), redact(nv_key, nv)))
 report.append("[explicit] taken from new .env overrides: %d" % len(explicit))
 for k in explicit:
     report.append("  ! %s" % k)
@@ -1139,8 +1370,8 @@ with open(diff_file, "w", encoding="utf-8") as fh:
     fh.write("\n".join(report) + "\n")
 
 sys.stderr.write(
-    "[one-click] env merge: +%d new, ~%d default-updated, =%d preserved, ^%d migrated-legacy, >%d kept-extra, -%d dropped%s\n" % (
-        len(added), len(updated_default), len(preserved), len(migrated_legacy), len(extra), len(dropped),
+    "[one-click] env merge: +%d new, ~%d default-updated, =%d preserved, ^%d migrated-legacy, @%d migrated-external, >%d kept-extra, -%d dropped%s\n" % (
+        len(added), len(updated_default), len(preserved), len(migrated_legacy), len(migrated_external), len(extra), len(dropped),
         "" if has_baseline else " (two-way fallback: no baseline)"))
 PY
 }
