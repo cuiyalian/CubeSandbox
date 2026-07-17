@@ -157,7 +157,7 @@ function ClusterSection() {
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <div className="flex-1 rounded-lg border border-border/60 bg-card/40 px-3 py-2 font-mono text-sm text-foreground/70">
-              {cfg?.apiEndpoint ?? `${window.location.origin}/cubeapi/v1`}
+              {cfg?.opsApiEndpoint ?? `${window.location.origin}/opsapi/v1`}
             </div>
             <button
               onClick={handleTest}
@@ -386,7 +386,7 @@ function AboutSection() {
       <div className="rounded-xl border border-border/60 bg-card/40 divide-y divide-border/40">
         {([
           { label: t('about.version'),     value: `v${version}`,                                             mono: true  },
-          { label: t('about.cubeApi'),     value: cfg?.apiEndpoint ?? `${window.location.origin}/cubeapi/v1`, mono: true  },
+          { label: t('about.cubeApi'),     value: cfg?.opsApiEndpoint ?? `${window.location.origin}/opsapi/v1`, mono: true  },
           { label: t('about.instanceType'),value: cfg?.instanceType ?? '—',                                   mono: false },
         ] as Array<{ label: string; value: string; mono: boolean }>).map(({ label, value, mono }) => (
           <div key={label} className="flex items-center justify-between px-5 py-3.5">
