@@ -47,13 +47,19 @@ func Create(ctx context.Context, calleeEp string,
 
 func AppSnapshot(ctx context.Context, calleeEp string,
 	req *cubebox.AppSnapshotRequest) (*cubebox.AppSnapshotResponse, error) {
-	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+
+	rpcCtx, cancel := context.WithTimeout(ctx, time.Duration(
+		config.GetConfig().CubeletConf.AppSnapshotTimeoutInSec,
+	)*time.Second)
+	defer cancel()
+
+	conn, err := grpcconn.GetWorkerConn(rpcCtx, calleeEp)
 	if err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	return c.AppSnapshot(ctx, req)
+	return c.AppSnapshot(rpcCtx, req)
 }
 
 func CommitSandbox(ctx context.Context, calleeEp string,
