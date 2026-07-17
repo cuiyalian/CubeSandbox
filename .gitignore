@@ -1,6 +1,9 @@
 # Rust build artifacts (per-module)
 **/target/
 
+# Node.js dependencies
+**/node_modules/
+
 # IDE
 .idea/
 .vscode/

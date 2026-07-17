@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod sandboxes;
 pub mod snapshots;
 pub mod templates;
+pub mod terminal;
 
 use crate::{
     config::ServerConfig,
@@ -86,22 +87,28 @@ pub struct AppServices {
     pub sandboxes: sandboxes::SandboxService,
     pub snapshots: snapshots::SnapshotService,
     pub templates: templates::TemplateService,
+    pub terminal: terminal::TerminalService,
 }
 
 impl AppServices {
     pub fn new(config: &ServerConfig, cubemaster: CubeMasterClient) -> Self {
+        let sandboxes = sandboxes::SandboxService::new(
+            cubemaster.clone(),
+            config.instance_type.clone(),
+            config.sandbox_domain.clone(),
+        );
         Self {
             cluster: cluster::ClusterService::new(cubemaster.clone()),
-            sandboxes: sandboxes::SandboxService::new(
-                cubemaster.clone(),
-                config.instance_type.clone(),
-                config.sandbox_domain.clone(),
-            ),
+            sandboxes: sandboxes.clone(),
             snapshots: snapshots::SnapshotService::new(
                 cubemaster.clone(),
                 config.instance_type.clone(),
             ),
-            templates: templates::TemplateService::new(cubemaster, config.instance_type.clone()),
+            templates: templates::TemplateService::new(
+                cubemaster.clone(),
+                config.instance_type.clone(),
+            ),
+            terminal: terminal::TerminalService::new(sandboxes),
         }
     }
 }
