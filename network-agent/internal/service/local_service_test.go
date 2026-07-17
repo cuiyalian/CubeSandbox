@@ -263,7 +263,7 @@ func TestRecoverCleansOrphanTapsWithoutPersistedState(t *testing.T) {
 			Name:  tap.Name,
 			Index: tap.Index,
 			IP:    tap.IP,
-			File:  os.NewFile(uintptr(1), "/dev/null"),
+			File:  newTestTapFile(t),
 		}, nil
 	}
 	cubevsListTAPDevices = func() ([]cubevs.TAPDevice, error) { return nil, nil }
@@ -362,7 +362,7 @@ func TestRecoverKeepsPersistedTapAndRemovesOnlyOrphans(t *testing.T) {
 			Name:  tap.Name,
 			Index: tap.Index,
 			IP:    tap.IP,
-			File:  os.NewFile(uintptr(1), "/dev/null"),
+			File:  newTestTapFile(t),
 		}, nil
 	}
 	cubevsAttachFilter = func(uint32) error { return nil }
@@ -584,15 +584,11 @@ func TestEnsureReleaseEnsureReusesTapFromPool(t *testing.T) {
 	if _, err := svc.ReleaseNetwork(t.Context(), &ReleaseNetworkRequest{SandboxID: "sandbox-1"}); err != nil {
 		t.Fatalf("ReleaseNetwork error=%v", err)
 	}
-	if len(svc.tapPool) != 0 {
-		t.Fatalf("tapPool len=%d, want 0 before async preparation", len(svc.tapPool))
-	}
-	if len(svc.abnormalTapPool) != 1 {
-		t.Fatalf("abnormalTapPool len=%d, want 1 pending async preparation", len(svc.abnormalTapPool))
-	}
-	svc.handleAbnormalTaps()
 	if len(svc.tapPool) != 1 {
-		t.Fatalf("tapPool len=%d, want 1", len(svc.tapPool))
+		t.Fatalf("tapPool len=%d, want 1 after synchronous pool preparation", len(svc.tapPool))
+	}
+	if len(svc.abnormalTapPool) != 0 {
+		t.Fatalf("abnormalTapPool len=%d, want 0 when pool preparation succeeds", len(svc.abnormalTapPool))
 	}
 	second, err := svc.EnsureNetwork(t.Context(), &EnsureNetworkRequest{SandboxID: "sandbox-2"})
 	if err != nil {
