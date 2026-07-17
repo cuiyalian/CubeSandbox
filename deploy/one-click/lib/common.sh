@@ -624,6 +624,32 @@ upsert_env_kv() {
   mv -f "${tmp_file}" "${env_file}"
 }
 
+# remove_env_kv deletes KEY=... lines from env_file. Used when switching Redis
+# modes (Sentinel <-> standalone) so stale sentinel/host keys cannot keep the
+# previous mode alive via ":-" fallbacks in downstream scripts.
+remove_env_kv() {
+  local env_file="$1"
+  local key="$2"
+  local tmp_file
+  local old_umask
+  [[ -f "${env_file}" ]] || return 0
+
+  old_umask="$(umask)"
+  umask 077
+  tmp_file="$(mktemp "${env_file}.XXXXXX")"
+  umask "${old_umask}"
+  chmod 600 "${tmp_file}"
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" == "${key}="* ]]; then
+      continue
+    fi
+    printf '%s\n' "${line}" >> "${tmp_file}"
+  done < "${env_file}"
+
+  mv -f "${tmp_file}" "${env_file}"
+}
+
 redis_cli_help_output() {
   command -v redis-cli >/dev/null 2>&1 || return 1
   redis-cli --help 2>&1 || true
