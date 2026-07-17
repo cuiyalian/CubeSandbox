@@ -331,6 +331,26 @@ You can also point to prebuilt binaries to skip compilation:
 | `CUBE_API_HEALTH_ADDR` | `127.0.0.1:3000` | cube-api health check address |
 | `CUBE_API_SANDBOX_DOMAIN` | `cube.app` | Sandbox domain for CubeProxy routing |
 
+### Native Image Export
+
+Native image export requires HTTPS by default. To explicitly allow a registry
+served over HTTP, add its exact host (including any non-default port) to the
+CubeMaster configuration file. Host matching is case-insensitive:
+
+```yaml
+common:
+  native_insecure_registries:
+    - registry.internal:5000
+```
+
+All registries omitted from this list continue to require HTTPS.
+The same allowlist is honored by the daemonless skopeo fallback path.
+
+> [!WARNING]
+> HTTP does not encrypt registry traffic. If image credentials are supplied for
+> an allowlisted registry, they are transmitted in cleartext. Only use this
+> option on a trusted private network, and prefer HTTPS whenever possible.
+
 ### Docker Mirror (Optional)
 
 | Variable | Default | Description |

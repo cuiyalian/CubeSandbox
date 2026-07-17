@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,22 @@ var nativeCopyBufferPool = sync.Pool{
 func nativeRootfsExportEnabled() bool {
 	v, err := strconv.ParseBool(os.Getenv("CUBEMASTER_NATIVE_ROOTFS_EXPORT_ENABLED"))
 	return err != nil || v
+}
+
+// nativeInsecureRegistryEnabled reports whether the native image exporter may
+// use HTTP for the registry that serves imageRef. Registry hosts must be listed
+// exactly, including a non-default port, in the CubeMaster configuration.
+func nativeInsecureRegistryEnabled(imageRef string, configuredHosts []string) bool {
+	registryHost := registryHostFromImageRef(imageRef)
+	if registryHost == "" {
+		return false
+	}
+	for _, configuredHost := range configuredHosts {
+		if strings.EqualFold(normalizeRegistryHost(strings.TrimSpace(configuredHost)), registryHost) {
+			return true
+		}
+	}
+	return false
 }
 
 // registryAuthOption converts PreparedSource credentials into a remote.Option.

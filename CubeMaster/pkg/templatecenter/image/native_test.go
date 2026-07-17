@@ -42,6 +42,76 @@ func TestNativeRootfsExportEnabledParsesEnv(t *testing.T) {
 	}
 }
 
+func TestNativeInsecureRegistryEnabled(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   []string
+		imageRef string
+		want     bool
+	}{
+		{
+			name:     "unset keeps TLS",
+			imageRef: "registry.example.com:5000/team/app:latest",
+			want:     false,
+		},
+		{
+			name:   "empty reference never matches",
+			config: []string{""},
+			want:   false,
+		},
+		{
+			name:     "exact host matches",
+			config:   []string{"registry.example.com:5000"},
+			imageRef: "docker://registry.example.com:5000/team/app:latest",
+			want:     true,
+		},
+		{
+			name:     "trims configured entries and ignores case",
+			config:   []string{"other.example.com", " REGISTRY.EXAMPLE.COM:5000 "},
+			imageRef: "registry.example.com:5000/team/app:latest",
+			want:     true,
+		},
+		{
+			name:     "different port does not match",
+			config:   []string{"registry.example.com:5000"},
+			imageRef: "registry.example.com:5001/team/app:latest",
+			want:     false,
+		},
+		{
+			name:     "repository path does not match host",
+			config:   []string{"registry.example.com/team"},
+			imageRef: "registry.example.com/team/app:latest",
+			want:     false,
+		},
+		{
+			name:     "docker hub can be allowlisted explicitly",
+			config:   []string{"docker.io"},
+			imageRef: "library/nginx:latest",
+			want:     true,
+		},
+		{
+			name:     "docker hub long-form alias is normalized",
+			config:   []string{"docker.io"},
+			imageRef: "index.docker.io/library/nginx:latest",
+			want:     true,
+		},
+		{
+			name:     "docker hub registry endpoint alias is normalized",
+			config:   []string{"registry-1.docker.io"},
+			imageRef: "docker.io/library/nginx:latest",
+			want:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := nativeInsecureRegistryEnabled(tt.imageRef, tt.config); got != tt.want {
+				t.Fatalf("nativeInsecureRegistryEnabled(%q)=%v, want %v", tt.imageRef, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestNativeExportConcurrencyParsesEnv(t *testing.T) {
 	t.Setenv(nativeExportJobsEnv, "")
 	if got := nativeExportConcurrency(); got != defaultNativeExportConcurrency {

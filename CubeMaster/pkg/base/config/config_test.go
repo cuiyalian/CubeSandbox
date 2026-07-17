@@ -274,6 +274,60 @@ func TestValidateAllowedHostMountPrefixes(t *testing.T) {
 	}
 }
 
+func TestValidateNativeInsecureRegistries(t *testing.T) {
+	tests := []struct {
+		name       string
+		registries []string
+		wantErr    bool
+	}{
+		{"empty list", nil, false},
+		{"hostname without port", []string{"registry.internal"}, false},
+		{"hostname with port", []string{"registry.internal:5000"}, false},
+		{"maximum valid port", []string{"registry.internal:65535"}, false},
+		{"localhost with port", []string{"localhost:5000"}, false},
+		{"IPv4 without port", []string{"192.0.2.10"}, false},
+		{"IPv4 with port", []string{"192.0.2.10:5000"}, false},
+		{"bracketed IPv6 without port", []string{"[2001:db8::1]"}, false},
+		{"bracketed IPv6 with port", []string{"[2001:db8::1]:5000"}, false},
+		{"reject empty entry", []string{""}, true},
+		{"reject surrounding whitespace", []string{" registry.internal:5000 "}, true},
+		{"reject scheme", []string{"http://registry.internal:5000"}, true},
+		{"reject repository path", []string{"registry.internal:5000/team"}, true},
+		{"reject credentials", []string{"user@registry.internal:5000"}, true},
+		{"reject query", []string{"registry.internal:5000?insecure=true"}, true},
+		{"reject zero port", []string{"registry.internal:0"}, true},
+		{"reject port above maximum", []string{"registry.internal:65536"}, true},
+		{"reject oversized port", []string{"registry.internal:999999"}, true},
+		{"reject text port", []string{"registry.internal:text"}, true},
+		{"reject trailing colon", []string{"registry.internal:"}, true},
+		{"reject unbracketed IPv6", []string{"2001:db8::1"}, true},
+		{"reject bracketed IPv4", []string{"[192.0.2.10]:5000"}, true},
+		{"reject invalid bracketed IPv6", []string{"[registry.internal]:5000"}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Config{
+				Common: &CommonConf{
+					NativeInsecureRegistries: tt.registries,
+				},
+				Log: &log.Conf{},
+			}
+			err := validate(c)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateNativeInsecureRegistryPortReportsMalformedMultiColonEntry(t *testing.T) {
+	err := validateNativeInsecureRegistryPort("registry.internal:5000:5000")
+	assert.ErrorContains(t, err, "must be a valid host[:port] or a bracketed IPv6 address")
+}
+
 func TestGetAllowedHostMountPrefixes_Default(t *testing.T) {
 	old := cfg
 	cfg = nil
@@ -321,4 +375,30 @@ func TestGetAllowedHostMountPrefixes_DefaultDefensiveCopy(t *testing.T) {
 	// package-level default must not be affected
 	got2 := GetAllowedHostMountPrefixes()
 	assert.Equal(t, "/data/shared/", got2[0])
+}
+
+func TestGetNativeInsecureRegistriesReturnsDefensiveCopy(t *testing.T) {
+	old := cfg
+	cfg = &Config{
+		Common: &CommonConf{
+			NativeInsecureRegistries: []string{"registry.internal:5000"},
+		},
+	}
+	defer func() { cfg = old }()
+
+	got := GetNativeInsecureRegistries()
+	assert.Equal(t, []string{"registry.internal:5000"}, got)
+
+	got[0] = "mutated.example"
+	assert.Equal(t, "registry.internal:5000", cfg.Common.NativeInsecureRegistries[0])
+}
+
+func TestGetNativeInsecureRegistriesReturnsNonNilEmptySlice(t *testing.T) {
+	old := cfg
+	cfg = nil
+	defer func() { cfg = old }()
+
+	got := GetNativeInsecureRegistries()
+	assert.NotNil(t, got)
+	assert.Empty(t, got)
 }

@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +96,10 @@ type CommonConf struct {
 	MaxNICQueue                     int               `yaml:"max_nic_queue"`
 	DisableCreateImageCluster       map[string]bool   `yaml:"disable_create_image_cluster"`
 	EnableAGSColdStartSwitch        bool              `yaml:"enable_ags_cold_start_switch"`
+	// NativeInsecureRegistries is an explicit allowlist of registry hosts the
+	// native and dockerless image exporters may contact over plain HTTP.
+	// Entries must exactly match the registry host, including non-default ports.
+	NativeInsecureRegistries []string `yaml:"native_insecure_registries"`
 }
 
 type AuthConf struct {
@@ -1145,6 +1152,13 @@ func validate(cfg *Config) error {
 			}
 		}
 	}
+	if cfg.Common != nil {
+		for _, registry := range cfg.Common.NativeInsecureRegistries {
+			if err := validateNativeInsecureRegistry(registry); err != nil {
+				return err
+			}
+		}
+	}
 	for _, p := range cfg.ExtraConf.AllowedHostMountPrefixes {
 		cleaned := filepath.Clean(p)
 		if cleaned == "/" || cleaned == "." || !filepath.IsAbs(p) {
@@ -1154,9 +1168,73 @@ func validate(cfg *Config) error {
 	return nil
 }
 
+func validateNativeInsecureRegistry(registry string) error {
+	if registry == "" || registry != strings.TrimSpace(registry) {
+		return fmt.Errorf("native_insecure_registries entry %q must be a registry host[:port] without surrounding whitespace", registry)
+	}
+	parsed, err := url.Parse("//" + registry)
+	if err != nil || parsed.Host != registry || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("native_insecure_registries entry %q must be a registry host[:port] without a scheme or path", registry)
+	}
+	if err := validateNativeInsecureRegistryPort(registry); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateNativeInsecureRegistryPort(registry string) error {
+	var port string
+	switch {
+	case strings.HasPrefix(registry, "["):
+		closeBracket := strings.IndexByte(registry, ']')
+		if closeBracket < 0 {
+			return fmt.Errorf("native_insecure_registries entry %q must use a valid bracketed IPv6 address", registry)
+		}
+		ip := net.ParseIP(registry[1:closeBracket])
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("native_insecure_registries entry %q must use a valid bracketed IPv6 address", registry)
+		}
+		if closeBracket == len(registry)-1 {
+			return nil
+		}
+		host, parsedPort, err := net.SplitHostPort(registry)
+		if err != nil || host == "" {
+			return fmt.Errorf("native_insecure_registries entry %q must use host[:port] syntax", registry)
+		}
+		port = parsedPort
+	case strings.Count(registry, ":") == 0:
+		return nil
+	case strings.Count(registry, ":") == 1:
+		host, parsedPort, err := net.SplitHostPort(registry)
+		if err != nil || host == "" {
+			return fmt.Errorf("native_insecure_registries entry %q must use host[:port] syntax", registry)
+		}
+		port = parsedPort
+	default:
+		return fmt.Errorf("native_insecure_registries entry %q must be a valid host[:port] or a bracketed IPv6 address", registry)
+	}
+
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 1 || value > 65535 {
+		return fmt.Errorf("native_insecure_registries entry %q must use a numeric port from 1 through 65535", registry)
+	}
+	return nil
+}
+
 //go:noinline
 func GetConfig() *Config {
 	return cfg
+}
+
+// GetNativeInsecureRegistries returns a copy of the configured HTTP registry
+// allowlist so callers cannot mutate the live CubeMaster configuration.
+func GetNativeInsecureRegistries() []string {
+	c := cfg
+	if c == nil || c.Common == nil || len(c.Common.NativeInsecureRegistries) == 0 {
+		return []string{}
+	}
+	return append([]string{}, c.Common.NativeInsecureRegistries...)
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}

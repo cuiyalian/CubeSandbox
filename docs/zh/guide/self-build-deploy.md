@@ -331,6 +331,24 @@ sudo ./down.sh
 | `CUBE_API_HEALTH_ADDR` | `127.0.0.1:3000` | cube-api 健康检查地址 |
 | `CUBE_API_SANDBOX_DOMAIN` | `cube.app` | 沙箱域名，用于 CubeProxy 路由 |
 
+### 原生镜像导出
+
+原生镜像导出默认要求 HTTPS。若必须允许某个 registry 通过 HTTP 提供镜像，请在
+CubeMaster 配置文件中写入其精确 host（包含非默认端口）。host 匹配不区分大小写：
+
+```yaml
+common:
+  native_insecure_registries:
+    - registry.internal:5000
+```
+
+未列在此白名单中的 registry 仍要求使用 HTTPS。
+无守护进程的 skopeo 回退路径也会使用同一白名单。
+
+> [!WARNING]
+> HTTP 不会加密 registry 流量。若为白名单中的 registry 提供镜像凭据，凭据将以明文
+> 传输。请仅在可信私有网络中使用此选项，并尽可能优先使用 HTTPS。
+
 ### Docker 镜像加速（可选）
 
 | 变量 | 默认值 | 说明 |
