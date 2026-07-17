@@ -10,6 +10,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${ONE_CLICK_DIR}/../.." && pwd)"
+CUBE_PROXY_START_SH="${ROOT_DIR}/CubeProxy/start.sh"
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
@@ -432,6 +434,187 @@ test_validation_library_fallback_die() {
   fi
 }
 
+test_cube_proxy_start_discover_resolver_nameservers() {
+  local resolv_conf="${TMP_DIR}/cube-proxy-resolver.conf"
+  local output=""
+
+  cat > "${resolv_conf}" <<'EOF'
+nameserver 127.0.0.53
+nameserver 100.100.2.136
+nameserver 100.100.2.136
+nameserver 999.999.999.999
+nameserver 0377.0377.0377.0377
+nameserver 169.254.254.53
+nameserver 2001:db8::1
+EOF
+
+  output="$(
+    CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
+      bash -c '
+        set -euo pipefail
+        source "'"${CUBE_PROXY_START_SH}"'"
+        discover_resolver_nameservers
+      '
+  )"
+
+  grep -Fxq "127.0.0.53" <<<"${output}" \
+    || fail "discover_resolver_nameservers should keep container-local loopback resolvers"
+  grep -Fxq "100.100.2.136" <<<"${output}" \
+    || fail "discover_resolver_nameservers should include upstream nameservers"
+  grep -Fxq "169.254.254.53" <<<"${output}" \
+    || fail "discover_resolver_nameservers should include link-local IPv4 nameservers"
+  if grep -Fxq "999.999.999.999" <<<"${output}" || grep -Fxq "0377.0377.0377.0377" <<<"${output}"; then
+    fail "discover_resolver_nameservers should skip invalid IPv4 nameservers"
+  fi
+  if grep -Fxq "2001:db8::1" <<<"${output}"; then
+    fail "discover_resolver_nameservers should skip IPv6 nameservers"
+  fi
+  if [[ "$(grep -Fxc "100.100.2.136" <<<"${output}")" != "1" ]]; then
+    fail "discover_resolver_nameservers should dedupe identical nameservers"
+  fi
+}
+
+test_cube_proxy_start_build_resolver_include() {
+  local output=""
+
+  output="$(
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      build_cube_proxy_resolver_include "169.254.254.53 100.100.2.136"
+    '
+  )"
+  [[ "${output}" == $'resolver 169.254.254.53 100.100.2.136 ipv6=off valid=30s;\nresolver_timeout 5s;' ]] \
+    || fail "build_cube_proxy_resolver_include should render the exact nginx include body (got: ${output})"
+
+  output="$(
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      build_cube_proxy_resolver_include ""
+    '
+  )"
+  [[ "${output}" == "# no nginx resolver required" ]] \
+    || fail "build_cube_proxy_resolver_include should render an explicit no-op marker for empty resolver lists"
+}
+
+test_cube_proxy_start_prepare_resolver_include_for_hostname() {
+  local resolv_conf="${TMP_DIR}/cube-proxy-hostname-resolv.conf"
+  local global_conf="${TMP_DIR}/cube-proxy-global.conf"
+  local resolver_inc="${TMP_DIR}/resolver.inc"
+
+  cat > "${resolv_conf}" <<'EOF'
+nameserver 169.254.254.53
+nameserver 100.100.2.136
+EOF
+
+  cat > "${global_conf}" <<'EOF'
+set $redis_ip "redis.example.com";
+EOF
+
+  if ! (
+    CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
+    CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
+    CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      prepare_resolver_include
+    '
+  ) >/dev/null 2>&1; then
+    fail "prepare_resolver_include should succeed for hostname Redis targets when resolvers are available"
+  fi
+
+  assert_contains "${resolver_inc}" "resolver 169.254.254.53 100.100.2.136 ipv6=off valid=30s;"
+  assert_contains "${resolver_inc}" "resolver_timeout 5s;"
+}
+
+test_cube_proxy_start_prepare_resolver_include_for_hostname_with_space_before_semicolon() {
+  local resolv_conf="${TMP_DIR}/cube-proxy-hostname-space-resolv.conf"
+  local global_conf="${TMP_DIR}/cube-proxy-global-space.conf"
+  local resolver_inc="${TMP_DIR}/resolver-space.inc"
+
+  cat > "${resolv_conf}" <<'EOF'
+nameserver 169.254.254.53
+EOF
+
+  cat > "${global_conf}" <<'EOF'
+set $redis_ip "redis.example.com" ;
+EOF
+
+  if ! (
+    CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
+    CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
+    CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      prepare_resolver_include
+    '
+  ) >/dev/null 2>&1; then
+    fail "prepare_resolver_include should accept global.conf redis_ip entries with whitespace before the semicolon"
+  fi
+
+  assert_contains "${resolver_inc}" "resolver 169.254.254.53 ipv6=off valid=30s;"
+  assert_contains "${resolver_inc}" "resolver_timeout 5s;"
+}
+
+test_cube_proxy_start_prepare_resolver_include_for_ip_literal() {
+  local global_conf="${TMP_DIR}/cube-proxy-global-ip.conf"
+  local resolver_inc="${TMP_DIR}/resolver-ip.inc"
+
+  cat > "${global_conf}" <<'EOF'
+set $redis_ip "127.0.0.1";
+EOF
+
+  if ! (
+    CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
+    CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      prepare_resolver_include
+    '
+  ) >/dev/null 2>&1; then
+    fail "prepare_resolver_include should succeed for Redis IP literals without resolvers"
+  fi
+
+  assert_contains "${resolver_inc}" "# no nginx resolver required"
+}
+
+test_cube_proxy_start_prepare_resolver_include_fails_without_resolver() {
+  local resolv_conf="${TMP_DIR}/cube-proxy-no-resolver.conf"
+  local global_conf="${TMP_DIR}/cube-proxy-global-no-resolver.conf"
+  local resolver_inc="${TMP_DIR}/resolver-none.inc"
+  local err="${TMP_DIR}/cube-proxy-no-resolver.err"
+
+  cat > "${resolv_conf}" <<'EOF'
+nameserver 2001:db8::1
+nameserver 999.999.999.999
+EOF
+
+  cat > "${global_conf}" <<'EOF'
+set $redis_ip "redis.example.com";
+EOF
+
+  if (
+    CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
+    CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
+    CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      prepare_resolver_include
+    '
+  ) >/dev/null 2>"${err}"; then
+    fail "prepare_resolver_include should fail fast when Redis is a hostname and no IPv4 resolver is available"
+  fi
+
+  assert_contains "${err}" "global.conf: \$redis_ip 'redis.example.com' is not an IP literal"
+  assert_contains "${err}" "IPv6-only resolvers are not currently supported"
+  assert_contains "${err}" "Ensure the container resolv.conf has at least one IPv4 nameserver."
+}
+
 test_redis_cli_help_supports_flag() {
   local stub_dir="${TMP_DIR}/redis-cli-help"
   local help_output=""
@@ -569,6 +752,13 @@ test_install_sh_wires_upgrade_flow() {
   assert_contains "${f}" 'check_cidr_preflight "192.168.0.0/18" "${cidr_skip_conflict}" "default CubeSandbox network CIDR" 24 16'
 }
 
+test_cube_proxy_resolver_wiring() {
+  assert_contains "${ROOT_DIR}/CubeProxy/nginx.conf" "include /usr/local/openresty/nginx/conf/includes/resolver.inc;"
+  assert_contains "${ROOT_DIR}/CubeProxy/start.sh" "discover_resolver_nameservers"
+  assert_contains "${ROOT_DIR}/CubeProxy/start.sh" "read_redis_host_from_global_conf"
+  assert_contains "${ROOT_DIR}/CubeProxy/start.sh" "prepare_resolver_include"
+}
+
 test_explicit_install_mode
 test_explicit_upgrade_requires_existing
 test_explicit_upgrade_with_existing
@@ -587,8 +777,15 @@ test_compute_control_plane_preflight
 test_patch_cubelet_config_template_refuses_symlink
 test_upgrade_preflight_and_backup
 test_validation_library_fallback_die
+test_cube_proxy_start_discover_resolver_nameservers
+test_cube_proxy_start_build_resolver_include
+test_cube_proxy_start_prepare_resolver_include_for_hostname
+test_cube_proxy_start_prepare_resolver_include_for_hostname_with_space_before_semicolon
+test_cube_proxy_start_prepare_resolver_include_for_ip_literal
+test_cube_proxy_start_prepare_resolver_include_fails_without_resolver
 test_redis_cli_help_supports_flag
 test_run_with_timeout_if_available
 test_install_sh_wires_upgrade_flow
+test_cube_proxy_resolver_wiring
 
 echo "install mode tests OK"
