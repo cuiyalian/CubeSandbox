@@ -42,6 +42,7 @@ const (
 	CADownloadActionPrefix         = "/ca/"
 	ListInventoryAction            = "/listinventory"
 	SandboxLogsAction              = "/sandbox/logs"
+	VolumeAction                   = "/volume"
 )
 
 func CubeURI() string {
@@ -108,6 +109,10 @@ func HttpHandler(w http.ResponseWriter, r *http.Request) {
 		rsp = handleRootfsArtifactAction(w, r, rt)
 	case r.URL.Path == actionURI(ListInventoryAction):
 		rsp = handleListInventoryAction(w, r, rt)
+	case r.URL.Path == actionURI(VolumeAction):
+		rsp = handleVolumeCollectionAction(w, r, rt)
+	case isVolumeIDPath(r.URL.Path):
+		rsp = handleVolumeResourceAction(w, r, rt)
 	default:
 		rt.RetCode = -1
 		rsp = &types.Res{
