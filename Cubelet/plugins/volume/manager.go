@@ -6,7 +6,6 @@ package volume
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"sync"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
@@ -35,8 +34,8 @@ import (
 //
 // # Concurrency
 //
-// Attach and Detach on the same volumeID are serialised by a sharded lock
-// keyed by hash(volumeID). This prevents two races:
+// Attach and Detach on the same volumeID are serialised by a per-volume lock
+// (volMu). This prevents two races:
 //
 //  1. Concurrent first-attaches: two goroutines both see Before==0 and both
 //     attempt host-level setup (e.g. mounting cosfs).
@@ -44,17 +43,14 @@ import (
 //  2. Interleaved attach/detach: a detach that sees After==0 starts tearing
 //     down the host mount while a concurrent attach has already incremented
 //     the count but has not yet called the plugin.
-const volumeLockShards = 64
-
 type Manager struct {
 	mu      sync.RWMutex
 	byName  map[string]VolumePlugin
 	ordered []VolumePlugin // insertion order, for diagnostics
 	rcStore *refcount.Store
 
-	// volShards serialises Attach/Detach for volumeIDs that hash to the same
-	// shard. Fixed size bounds memory (unlike a per-ID sync.Map).
-	volShards [volumeLockShards]sync.Mutex
+	// volMu serialises Attach/Detach calls that share the same volumeID.
+	volMu sync.Map // map[string]*sync.Mutex
 }
 
 var globalManager = &Manager{byName: make(map[string]VolumePlugin)}
@@ -227,13 +223,12 @@ func (m *Manager) ListDrivers() []string {
 	return names
 }
 
-// lockVolume acquires the shard mutex for volumeID and returns an unlock
-// function. Distinct volumeIDs may share a shard (coarser locking); the same
-// volumeID always maps to the same shard.
+// lockVolume acquires the per-volume mutex for volumeID and returns an unlock
+// function.  The lock is lazily created on first use and never deleted (the
+// number of distinct volumeIDs is small).
 func (m *Manager) lockVolume(volumeID string) func() {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(volumeID))
-	mu := &m.volShards[h.Sum32()%volumeLockShards]
+	v, _ := m.volMu.LoadOrStore(volumeID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
 }
