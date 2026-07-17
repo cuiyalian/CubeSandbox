@@ -26,7 +26,10 @@ type RedisWrap struct {
 	connectPeak   int64
 }
 
-const redisPoolKey = "redis"
+const (
+	redisPoolKey  = "redis"
+	dialTimeout   = 5 * time.Second
+)
 
 var (
 	safeMap sync.Map
@@ -64,7 +67,7 @@ func GetRedisConnPoolWrap(caller string, redisConf *config.RedisConf) *RedisWrap
 	}
 	redisW := &RedisWrap{
 		ModuleName: caller,
-		Addr:       redisConf.Nodes,
+		Addr:       redisDisplayAddr(redisConf),
 		redisConf:  redisConf,
 		RedisConnPool: &redis.Pool{
 			MaxIdle:     redisConf.MaxIdle,
@@ -114,7 +117,11 @@ func (r *RedisWrap) Dial() (c redis.Conn, err error) {
 	}()
 
 	for i := 0; i < 10; i++ {
-		c, err = newConn(r.redisConf.Nodes, r.redisConf.Password, r.redisConf.DbNo)
+		addr, resolveErr := resolveRedisAddr(r.redisConf)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		c, err = newConn(addr, r.redisConf.Password, r.redisConf.DbNo)
 		if err != nil {
 			continue
 		}
@@ -159,8 +166,8 @@ func (r *RedisWrap) reportMetric() {
 func newConn(serviceName string, passwd string, db int) (redis.Conn, error) {
 	CubeLog.Debugf("redis连接地址:%s", serviceName)
 	c, err := redis.Dial("tcp", serviceName,
-		redis.DialConnectTimeout(5*time.Second),
-		redis.DialReadTimeout(5*time.Second),
+		redis.DialConnectTimeout(dialTimeout),
+		redis.DialReadTimeout(dialTimeout),
 		redis.DialDatabase(db),
 		redis.DialPassword(passwd))
 	if err != nil {
