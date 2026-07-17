@@ -1022,6 +1022,16 @@ impl SandBox {
         container.unwrap().signal_container(exec_id, sig).await
     }
 
+    pub async fn close_io(&self, id: &String, exec_id: &String) -> Result<()> {
+        let mut containers = self.containers.lock().await;
+        let container = containers.get_mut(id);
+        if container.is_none() {
+            return Err(Error::NotFoundError(format!("not found container:{}", id)));
+        }
+
+        container.unwrap().close_io(exec_id).await
+    }
+
     pub async fn delete_container(&mut self, id: &String) -> Result<(u32, DateTime<Utc>)> {
         let mut container = {
             let mut containers = self.containers.lock().await;
@@ -1388,7 +1398,7 @@ impl SandBox {
 
         let mut containers = self.containers.lock().await;
         for (_, c) in containers.iter_mut() {
-            c.set_client(client.clone()).await;
+            c.set_client(client.clone()).await?;
         }
 
         let (sender, handle) = self.watch_oom().await?;

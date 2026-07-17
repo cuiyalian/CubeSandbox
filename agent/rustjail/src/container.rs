@@ -31,7 +31,7 @@ use std::fmt::Display;
 use std::fs;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use protocols::agent::StatsContainerResponse;
 
@@ -57,7 +57,10 @@ use std::sync::Arc;
 use slog::{debug, info, o, Logger};
 
 use crate::pipestream::PipeStream;
-use crate::sync::{read_sync, write_count, write_sync, SYNC_DATA, SYNC_FAILED, SYNC_SUCCESS};
+use crate::sync::{
+    read_sync, read_sync_with_timeout, write_count, write_sync, SYNC_DATA, SYNC_FAILED,
+    SYNC_SUCCESS,
+};
 use crate::sync_with_async::{read_async, write_async};
 use async_trait::async_trait;
 use rlimit::{setrlimit, Resource, Rlim};
@@ -71,6 +74,7 @@ const CRFD_FD: &str = "CRFD_FD";
 const CWFD_FD: &str = "CWFD_FD";
 const CLOG_FD: &str = "CLOG_FD";
 const FIFO_FD: &str = "FIFO_FD";
+const PARENT_READY_SYNC_TIMEOUT_SECS: u64 = 10;
 const HOME_ENV_KEY: &str = "HOME";
 const PIDNS_FD: &str = "PIDNS_FD";
 const CONSOLE_SOCKET_FD: &str = "CONSOLE_SOCKET_FD";
@@ -669,6 +673,10 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
 
     // notify parent that the child's ready to start
     write_sync(cwfd, SYNC_SUCCESS, "")?;
+    // Wait until the parent has installed process bookkeeping and stdio
+    // forwarding. Fast execs can otherwise exit before passfd output tasks are
+    // ready to drain stdout/stderr.
+    read_sync_with_timeout(crfd, Duration::from_secs(PARENT_READY_SYNC_TIMEOUT_SECS))?;
     let duration_stat = start.elapsed().as_millis();
     log_child!(
         cfd_log,
@@ -933,15 +941,15 @@ impl BaseContainer for LinuxContainer {
         let mut child_stderr = std::process::Stdio::null();
 
         if let Some(stdin) = p.stdin {
-            child_stdin = unsafe { std::process::Stdio::from_raw_fd(stdin) };
+            child_stdin = unsafe { std::process::Stdio::from_raw_fd(unistd::dup(stdin)?) };
         }
 
         if let Some(stdout) = p.stdout {
-            child_stdout = unsafe { std::process::Stdio::from_raw_fd(stdout) };
+            child_stdout = unsafe { std::process::Stdio::from_raw_fd(unistd::dup(stdout)?) };
         }
 
         if let Some(stderr) = p.stderr {
-            child_stderr = unsafe { std::process::Stdio::from_raw_fd(stderr) };
+            child_stderr = unsafe { std::process::Stdio::from_raw_fd(unistd::dup(stderr)?) };
         }
 
         let pidns = get_pid_namespace(&self.logger, linux)?;
@@ -982,8 +990,8 @@ impl BaseContainer for LinuxContainer {
 
         child.spawn()?;
 
-        // Drop the agent's copy of log-pipe write ends so only the container
-        // child holds them; the agent reads via parent_stdout/parent_stderr.
+        // Drop the agent's copy of child-side stdio fds so EOF on the parent
+        // side reflects the real container process lifetime.
         p.close_inherited_write_ends();
 
         unistd::close(crfd)?;
@@ -1038,11 +1046,16 @@ impl BaseContainer for LinuxContainer {
             let spec = self.config.spec.as_mut().unwrap();
             update_namespaces(&self.logger, spec, p.pid)?;
         }
+        let init = p.init;
+        p.setup_passfd_io().await;
         self.processes.insert(p.pid, p);
+        write_async(&mut pipe_w, SYNC_SUCCESS, "").await?;
 
-        let _ = log_handler
-            .await
-            .map_err(|e| warn!(logger, "joining log handler {:?}", e));
+        if init {
+            let _ = log_handler
+                .await
+                .map_err(|e| warn!(logger, "joining log handler {:?}", e));
+        }
         debug!(logger, "create process completed");
         Ok(())
     }
@@ -1515,7 +1528,6 @@ fn set_sysctls(sysctls: &HashMap<String, String>) -> Result<()> {
 }
 
 use std::process::Stdio;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub async fn execute_hook(logger: &Logger, h: &Hook, st: &OCIState) -> Result<()> {

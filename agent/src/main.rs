@@ -63,7 +63,7 @@ mod watcher;
 use mount::{cgroups_mount, general_mount};
 use sandbox::Sandbox;
 use signal::setup_signal_handler;
-use slog::{error, o, warn, Logger};
+use slog::{error, info, o, warn, Logger};
 use uevent::watch_uevents;
 
 use futures::future::join_all;
@@ -77,6 +77,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub mod passfd_io;
 mod rpc;
 mod tracer;
 
@@ -393,8 +394,24 @@ async fn start_sandbox(
         moniclock::Clock::new().elapsed().as_millis()
     );
     // vsock:///dev/vsock, port
+    info!(
+        logger,
+        "agent startup: binding ttrpc server at {}", config.server_addr
+    );
     let mut server = rpc::start(sandbox.clone(), config.server_addr.as_str())?;
+    info!(logger, "agent startup: binding passfd listener");
+    if let Err(e) = crate::passfd_io::start_passfd_listener(logger.clone()).await {
+        warn!(logger, "start_passfd_listener failed: {:?}", e);
+        println!("WARN: start_passfd_listener failed: {:?}", e);
+    }
+
+    info!(logger, "agent startup: starting ttrpc server loop");
     server.start().await?;
+    info!(logger, "agent startup: notifying vsock server ready");
+    if let Err(e) = rpc::notify_vsock_server_ready() {
+        error!(logger, "notify_vsock_server_ready failed: {:?}", e);
+        eprintln!("notify_vsock_server_ready failed: {:?}", e);
+    }
 
     rx.await?;
 
