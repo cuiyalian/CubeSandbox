@@ -863,13 +863,50 @@ install_systemd_units() {
   "${install_units_script}"
 }
 
+# systemctl only prints a terse "Job for <unit> failed" line when a unit fails to
+# start and never echoes the child's own ExecStart/ExecStartPost output. So the
+# actionable message a child logged -- e.g. cube-proxy aborting with "port 8082 is
+# already in use" -- is swallowed and the install looks like a silent stall. Walk
+# the target's requirement tree and dump the status + recent journal of every
+# cube-sandbox-* unit that did not reach 'active', so the operator sees the root
+# cause instead of an unexplained abort.
+dump_failed_cube_units() {
+  local target="$1"
+  local unit state found=0
+  while IFS= read -r unit; do
+    # `list-dependencies --plain` emits one unit per line; strip any residual
+    # whitespace so the glob match is exact (unit names never contain spaces).
+    unit="${unit//[[:space:]]/}"
+    [[ "${unit}" == cube-sandbox-*.service ]] || continue
+    if ! systemctl is-active --quiet "${unit}"; then
+      found=1
+      state="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+      log "----- ${unit} (state: ${state:-unknown}) -----"
+      systemctl status --no-pager --lines=0 "${unit}" >&2 || true
+      journalctl --no-pager -u "${unit}" -n 40 >&2 || true
+    fi
+  done < <(systemctl list-dependencies --plain "${target}" 2>/dev/null || true)
+  # Fallback when the dependency walk surfaced nothing (unexpected unit naming or
+  # an old systemd without --plain): dump whatever systemd currently flags failed.
+  if [[ "${found}" -eq 0 ]]; then
+    systemctl --failed --no-pager >&2 || true
+  fi
+}
+
 start_systemd_target() {
   local target
   target="$(systemd_target_for_role "${DEPLOY_ROLE}")"
   systemctl disable --now \
     cube-sandbox-control.target \
     cube-sandbox-compute.target >/dev/null 2>&1 || true
-  systemctl enable --now "${target}"
+  # `enable --now` returns non-zero as soon as a required child unit fails to
+  # start. Without this guard `set -e` would abort the installer right here --
+  # before the quickcheck below ever runs -- leaving no diagnostics on screen.
+  if ! systemctl enable --now "${target}"; then
+    log "ERROR: 'systemctl enable --now ${target}' failed; dumping failed unit diagnostics"
+    dump_failed_cube_units "${target}"
+    die "failed to start ${target}; inspect the unit status/journal above for the root cause. A common one is a port already in use: cube-proxy uses host networking and needs its HTTP/HTTPS and admin ports free -- override the admin port with CUBE_PROXY_ADMIN_PORT if 8082 is taken."
+  fi
 }
 
 # When external MySQL/Redis is configured, mask the local container systemd
