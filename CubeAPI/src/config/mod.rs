@@ -2,7 +2,62 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use serde::Deserialize;
+use serde::{de::Error as _, Deserialize, Deserializer};
+use std::fmt;
+
+/// One outbound Webhook subscription. Configure subscriptions as a JSON array
+/// in `CUBE_API_WEBHOOK_ENDPOINTS`.
+#[derive(Deserialize, Clone)]
+pub struct WebhookEndpointConfig {
+    #[serde(deserialize_with = "deserialize_webhook_url")]
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_webhook_secret")]
+    pub secret: Option<String>,
+}
+
+impl fmt::Debug for WebhookEndpointConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebhookEndpointConfig")
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn deserialize_webhook_url<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    let url = reqwest::Url::parse(&value).map_err(D::Error::custom)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(D::Error::custom("webhook URL must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(D::Error::custom(
+            "webhook URL must not contain userinfo credentials",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_webhook_secret<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let secret = Option::<String>::deserialize(deserializer)?;
+    match secret {
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if value.len() < 16 => {
+            Err(D::Error::custom("webhook secret must be at least 16 bytes"))
+        }
+        other => Ok(other),
+    }
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
@@ -71,6 +126,22 @@ pub struct ServerConfig {
     /// Example: mysql://cube:cube_pass@127.0.0.1:3306/cube_mvp
     #[serde(default = "default_database_url")]
     pub database_url: Option<String>,
+
+    /// Outbound Webhook subscriptions. An empty event list subscribes to every event.
+    #[serde(default = "default_webhook_endpoints")]
+    pub webhook_endpoints: Vec<WebhookEndpointConfig>,
+
+    /// Maximum delivery attempts after the initial request.
+    #[serde(default = "default_webhook_max_retries")]
+    pub webhook_max_retries: usize,
+
+    /// Per-attempt HTTP request timeout in milliseconds.
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub webhook_timeout_ms: u64,
+
+    /// Initial exponential-backoff delay in milliseconds.
+    #[serde(default = "default_webhook_retry_base_ms")]
+    pub webhook_retry_base_ms: u64,
 }
 
 fn default_bind() -> String {
@@ -108,6 +179,40 @@ fn default_database_url() -> Option<String> {
     std::env::var("DATABASE_URL")
         .ok()
         .or_else(default_cube_sandbox_mysql_url)
+}
+fn default_webhook_endpoints() -> Vec<WebhookEndpointConfig> {
+    let raw = match std::env::var("CUBE_API_WEBHOOK_ENDPOINTS") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return Vec::new(),
+    };
+    match parse_webhook_endpoints(&raw) {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            tracing::warn!(error = %error, "ignoring invalid CUBE_API_WEBHOOK_ENDPOINTS JSON");
+            Vec::new()
+        }
+    }
+}
+fn parse_webhook_endpoints(raw: &str) -> Result<Vec<WebhookEndpointConfig>, serde_json::Error> {
+    serde_json::from_str(raw)
+}
+fn default_webhook_max_retries() -> usize {
+    std::env::var("CUBE_API_WEBHOOK_MAX_RETRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3)
+}
+fn default_webhook_timeout_ms() -> u64 {
+    std::env::var("CUBE_API_WEBHOOK_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5_000)
+}
+fn default_webhook_retry_base_ms() -> u64 {
+    std::env::var("CUBE_API_WEBHOOK_RETRY_BASE_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(250)
 }
 
 fn default_cube_sandbox_mysql_url() -> Option<String> {
@@ -148,6 +253,52 @@ impl Default for ServerConfig {
             log_prefix: default_log_prefix(),
             auth_callback_url: None,
             database_url: default_database_url(),
+            webhook_endpoints: default_webhook_endpoints(),
+            webhook_max_retries: default_webhook_max_retries(),
+            webhook_timeout_ms: default_webhook_timeout_ms(),
+            webhook_retry_base_ms: default_webhook_retry_base_ms(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_webhook_endpoints_and_optional_fields() {
+        let endpoints = parse_webhook_endpoints(
+            r#"[
+                {"url":"https://first.example/hooks","events":["sandbox.created"],"secret":"shared-secret-123"},
+                {"url":"https://second.example/hooks"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].events, ["sandbox.created"]);
+        assert_eq!(endpoints[0].secret.as_deref(), Some("shared-secret-123"));
+        let debug = format!("{:?}", endpoints[0]);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("shared-secret-123"));
+        assert!(endpoints[1].events.is_empty());
+        assert!(endpoints[1].secret.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_webhook_endpoint_json() {
+        assert!(parse_webhook_endpoints("not-json").is_err());
+        assert!(parse_webhook_endpoints(r#"[{"events":[]}]"#).is_err());
+        assert!(parse_webhook_endpoints(r#"[{"url":"ftp://example.com/hook"}]"#).is_err());
+        assert!(
+            parse_webhook_endpoints(r#"[{"url":"https://user:secret@example.com/hook"}]"#).is_err()
+        );
+        assert!(parse_webhook_endpoints(
+            r#"[{"url":"https://example.com/hook","secret":"short"}]"#
+        )
+        .is_err());
+        let endpoints =
+            parse_webhook_endpoints(r#"[{"url":"https://example.com/hook","secret":""}]"#).unwrap();
+        assert!(endpoints[0].secret.is_none());
     }
 }
