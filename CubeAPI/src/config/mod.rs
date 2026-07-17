@@ -71,6 +71,12 @@ pub struct ServerConfig {
     /// Example: mysql://cube:cube_pass@127.0.0.1:3306/cube_mvp
     #[serde(default = "default_database_url")]
     pub database_url: Option<String>,
+
+    /// Optional Webhook TOML config path.
+    ///
+    /// Env var: `CUBE_API_WEBHOOK_CONFIG`. When unset, Webhook delivery is disabled.
+    #[serde(default = "default_webhook_config_path")]
+    pub webhook_config_path: Option<String>,
 }
 
 fn default_bind() -> String {
@@ -108,6 +114,12 @@ fn default_database_url() -> Option<String> {
     std::env::var("DATABASE_URL")
         .ok()
         .or_else(default_cube_sandbox_mysql_url)
+}
+
+fn default_webhook_config_path() -> Option<String> {
+    std::env::var("CUBE_API_WEBHOOK_CONFIG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn default_cube_sandbox_mysql_url() -> Option<String> {
@@ -148,6 +160,7 @@ impl Default for ServerConfig {
             log_prefix: default_log_prefix(),
             auth_callback_url: None,
             database_url: default_database_url(),
+            webhook_config_path: default_webhook_config_path(),
         }
     }
 }
