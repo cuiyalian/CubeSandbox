@@ -90,6 +90,13 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		rsp.Ret.RetMsg = "should provide sandbox id"
 		return
 	}
+	if ret := normalizeSandboxIDInReq(ctx, &req.SandboxID); ret != nil {
+		rsp.Ret = ret
+		return
+	}
+	destroyReq.SandboxID = req.SandboxID
+	t.BaseInfo.SandboxID = req.SandboxID
+	rsp.SandboxID = req.SandboxID
 
 	switch req.InstanceType {
 	case cubebox.InstanceType_cubebox.String():

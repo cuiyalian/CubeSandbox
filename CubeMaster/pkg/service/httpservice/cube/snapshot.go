@@ -191,20 +191,31 @@ func handleSandboxRollbackAction(w http.ResponseWriter, r *http.Request, rt *Cub
 	if req.SandboxID == "" {
 		req.SandboxID = pathSandboxID
 	}
-	if pathSandboxID != "" && strings.TrimSpace(req.SandboxID) != pathSandboxID {
-		return &operationResponse{
-			Res: &types.Res{Ret: &types.Ret{
-				RetCode: int(errorcode.ErrorCode_MasterParamsError),
-				RetMsg:  "sandbox_id in path does not match request body",
-			}},
-		}
-	}
 	if requestID == "" || strings.TrimSpace(req.SandboxID) == "" || strings.TrimSpace(req.SnapshotID) == "" {
 		return &operationResponse{
 			Res: &types.Res{Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_MasterParamsError),
 				RetMsg:  "request_id, sandbox_id and snapshot_id are required",
 			}},
+		}
+	}
+	if resolved, ret := sandbox.NormalizeSandboxIDParam(r.Context(), req.SandboxID); ret != nil {
+		return &operationResponse{Res: &types.Res{Ret: ret}}
+	} else {
+		req.SandboxID = resolved
+	}
+	if pathSandboxID != "" {
+		resolvedPath, pathRet := sandbox.NormalizeSandboxIDParam(r.Context(), pathSandboxID)
+		if pathRet != nil {
+			return &operationResponse{Res: &types.Res{Ret: pathRet}}
+		}
+		if resolvedPath != req.SandboxID {
+			return &operationResponse{
+				Res: &types.Res{Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_MasterParamsError),
+					RetMsg:  "sandbox_id in path does not match request body",
+				}},
+			}
 		}
 	}
 	ctx, cancel := snapshotExecutionContext(r.Context(), map[string]any{
@@ -301,6 +312,11 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 				RetMsg:  "sandbox_id is required",
 			}},
 		}
+	}
+	if resolved, ret := sandbox.NormalizeSandboxIDParam(r.Context(), req.SandboxID); ret != nil {
+		return &snapshotResponse{Res: &types.Res{Ret: ret}}
+	} else {
+		req.SandboxID = resolved
 	}
 	requestID := firstNonEmptyTrimmed(req.RequestID, req.LegacyRequestID)
 	if requestID == "" {
