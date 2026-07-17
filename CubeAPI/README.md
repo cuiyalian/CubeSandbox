@@ -10,6 +10,7 @@ No client code changes are needed — simply point `E2B_API_URL` and `E2B_API_KE
 
 - [Supported Features](#supported-features)
 - [Quick Start](#quick-start)
+- [Webhook Event Notifications](#webhook-event-notifications)
 - [Examples](#examples)
 
 ---
@@ -73,6 +74,138 @@ CubeAPI also exposes dashboard-oriented routes under `/cubeapi/v1`. The one-clic
 
 ---
 
+## Webhook Event Notifications
+
+CubeAPI can asynchronously POST best-effort notifications to configured HTTP endpoints when these sandbox lifecycle events occur:
+
+- `sandbox.created`
+- `sandbox.deleted`
+- `sandbox.paused`
+- `sandbox.resumed`
+
+Webhooks are implemented as an internal logging backend, not as a new REST API route. API handlers emit `LogEvent` values, and the existing `MultiLogger` fans them out to `FileLogger` and, when configured, `HttpLogger`. HTTP delivery and retries run asynchronously and do not block sandbox create, delete, pause, or resume operations. A failed delivery does not change the sandbox API response. If `CUBE_API_WEBHOOK_ENDPOINTS` is set but is not valid JSON, or an explicitly configured endpoint is invalid, CubeAPI fails during startup instead of silently disabling webhooks.
+
+### Configuration
+
+Set `CUBE_API_WEBHOOK_ENDPOINTS` to a JSON array:
+
+```bash
+export CUBE_API_WEBHOOK_ENDPOINTS='[
+  {
+    "url": "http://127.0.0.1:18080/webhook",
+    "events": ["sandbox.created", "sandbox.deleted", "sandbox.paused", "sandbox.resumed"],
+    "secret": "test-secret",
+    "enabled": true,
+    "allow_private_urls": true
+  }
+]'
+```
+
+The array may contain multiple endpoint objects. CubeAPI evaluates each endpoint independently and fans a matching event out to every enabled endpoint.
+
+Each endpoint supports:
+
+| Field | Description |
+|-------|-------------|
+| `url` | Webhook receiver URL. |
+| `events` | Event names subscribed to by this endpoint. |
+| `secret` | Optional HMAC secret. When omitted, the request is unsigned. |
+| `enabled` | Whether the endpoint is active. Optional, default `true`. |
+| `allow_private_urls` | Optional, default `false`. Explicitly permit this endpoint to target a local-development or internal receiver, such as `localhost`, a loopback IP, a private IP, or a link-local IP. |
+
+### Webhook Payload Size Limit
+
+`WEBHOOK__MAX_PAYLOAD_BYTES` sets the maximum size of a fully serialized webhook request body. It is a global webhook setting and is not part of the endpoint objects configured through `CUBE_API_WEBHOOK_ENDPOINTS`. The default is 262144 bytes (256 KiB). The value must be greater than zero and cannot exceed 1048576 bytes (1 MiB).
+
+```bash
+export WEBHOOK__MAX_PAYLOAD_BYTES=262144
+```
+
+CubeAPI measures the UTF-8 byte length after the complete JSON payload has been serialized. A payload at the configured limit is allowed. A larger payload is not delivered to endpoints that match the event and is not retried. This does not affect the originating CubeAPI operation.
+
+This setting provides a predictable size boundary for webhook delivery. Configure it to match expected event sizes and the receiver's request-body limit, up to the 1 MiB hard maximum. It does not prevent the temporary allocation required to serialize an oversized payload and is not a limit on CubeAPI's total memory use.
+
+### Endpoint URL Validation
+
+CubeAPI validates every configured endpoint URL at startup and refuses to start on a violation:
+
+- URLs that embed credentials (`http://user:pass@host/...`) are always rejected, regardless of `allow_private_urls`.
+- URLs targeting obviously invalid or unsafe addresses are always rejected, even when `allow_private_urls` is `true`: the unspecified addresses `0.0.0.0` and `::`, the broadcast address `255.255.255.255`, and multicast addresses (`224.0.0.0/4`, `ff00::/8`).
+- URLs targeting non-public addresses (loopback `127.0.0.0/8` and `::1`, private `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `fc00::/7`, link-local `169.254.0.0/16` and `fe80::/10`, or the hostname `localhost`) are rejected by default. Set `"allow_private_urls": true` on that endpoint to permit them; use this only for local development or trusted internal receivers.
+- Domain-name endpoints are resolved during startup. Resolution failures and empty results fail startup. Every resolved IPv4 and IPv6 address must pass the same validation rules; mixed public and non-public results are rejected unless the endpoint explicitly sets `"allow_private_urls": true`.
+- Validation error messages identify the endpoint by index only; they never include the URL, embedded credentials, or the endpoint secret.
+
+Resolved domain addresses are pinned for the lifetime of the shared HTTP client, while the original hostname remains in the URL for HTTPS certificate validation and SNI. DNS changes or receiver IP rotation require restarting CubeAPI. Continue to restrict outbound network access at the deployment layer as defense in depth.
+
+Event filtering follows these rules:
+
+- `enabled = false`: skip the endpoint.
+- `events = []`: subscribe to the four sandbox lifecycle events listed above.
+- `events = ["*"]`: subscribe to every `LogEvent`.
+- Any other non-empty list: match event names exactly.
+
+Do not combine `"*"` with explicit event names in the same endpoint. Use either `events = ["*"]` or an explicit list; mixed subscriptions are rejected during startup.
+
+### Request Format
+
+Each event is sent as one HTTP POST per matching endpoint. Requests include:
+
+```text
+Content-Type: application/json
+User-Agent: CubeAPI-Webhook/1.0
+X-Cube-Webhook-Event: <event>
+X-Cube-Webhook-Delivery: <uuid>
+X-Cube-Webhook-Timestamp: <unix-seconds>
+X-Cube-Webhook-Signature: v1=<lowercase-hex>
+```
+
+`X-Cube-Webhook-Signature` is present only when the endpoint has a `secret`. It is an HMAC-SHA256 over the exact bytes below:
+
+```text
+timestamp + "." + delivery_id + "." + raw_request_body
+```
+
+The `timestamp` and `delivery_id` values are taken from their corresponding request headers. `raw_request_body` means the exact body bytes received over HTTP, before parsing or reformatting JSON. The signature header format is exactly `v1=<lowercase-hex>`; receivers must not expect `sha256=<hex>`.
+
+The JSON payload contains delivery metadata and flattened event fields:
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "timestamp": "2026-07-01T08:00:00Z",
+  "level": "info",
+  "event": "sandbox.created",
+  "sandbox_id": "sandbox-123",
+  "template_id": "template-456"
+}
+```
+
+Lifecycle payloads include `event`, `timestamp`, and `sandbox_id`; they also include the delivery `id` and log `level`. `template_id` is included when it is available, such as for `sandbox.created` and `sandbox.resumed`, but callers must not assume it is present on every event. The payload is not a complete `Sandbox` object. Lifecycle handlers do not add tokens, environment variables, network configuration, or runtime state to these events.
+
+### Delivery Semantics
+
+- Any `2xx` response is successful.
+- Network errors, request timeouts, `408`, `425`, `429`, and `5xx` responses are retried with exponential backoff capped by `max_backoff_ms`.
+- `3xx` and other `4xx` responses are not retried.
+- Delivery failures are logged but do not change the sandbox API result.
+- Events whose fully serialized payload exceeds `max_payload_bytes` (default 256 KiB, hard maximum 1 MiB) are dropped for all matching endpoints and logged locally; they are never signed, sent, or retried.
+- Delivery is best-effort. CubeAPI does not implement batch delivery, a database outbox, disk spool, persistent replay, dead-letter queues, or exactly-once delivery.
+
+### Alerting and Enterprise IM Integration
+
+CubeAPI sends a generic signed HTTP event and does not implement vendor-specific bot protocols. To integrate WeCom, Feishu, Slack, or another alerting platform, point CubeAPI at a small adapter service that:
+
+1. verifies the CubeAPI HMAC signature against the raw request body;
+2. maps the generic event to the vendor's message format;
+3. stores and uses the vendor webhook key or token outside CubeAPI; and
+4. handles vendor-specific rate limits and errors.
+
+The same adapter pattern works for generic HTTP alerting systems. Do not put bot tokens, credentials, or complete sandbox objects into webhook event fields.
+
+For a step-by-step local validation guide and a standard-library receiver, see the [English guide](examples/webhook-receiver/README.md) or the [简体中文指南](examples/webhook-receiver/README_zh.md).
+
+---
+
 ## Examples
 
 The [`examples/`](examples/) directory provides complete examples based on the official `e2b` / `e2b-code-interpreter` Python SDK.
@@ -132,4 +265,5 @@ python pause.py
 python create_with_mount.py
 python browser.py
 python test.py
+```
 

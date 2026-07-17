@@ -17,6 +17,7 @@ mod routes;
 mod services;
 mod state;
 
+use anyhow::Context;
 use clap::Parser;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
@@ -135,6 +136,11 @@ fn main() -> anyhow::Result<()> {
     // ── Config ─────────────────────────────────────────────────────────────
     let mut cfg = config::ServerConfig::from_env().unwrap_or_default();
 
+    // Fail fast when CUBE_API_WEBHOOK_ENDPOINTS is set but malformed; otherwise
+    // webhooks would be silently disabled. Must run after from_env() so values
+    // loaded from .env by dotenvy are visible.
+    config::validate_webhook_endpoints_env()?;
+
     // CLI flags override env vars / config file (highest priority)
     if cli.debug {
         cfg.log_level = "debug".to_string();
@@ -199,7 +205,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()> {
-    use logging::{arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, LogLevel};
+    use logging::{
+        arc, file::FileLogger, filtered::FilteredLogger, http::HttpLogger, multi::MultiLogger,
+        LogLevel,
+    };
 
     // ── Logger ────────────────────────────────────────────────────────────
     let min_level = if debug {
@@ -209,16 +218,34 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     };
 
     let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
+    let mut multi_logger = MultiLogger::new().add(arc(file_logger));
+    let enabled_endpoint_count = cfg
+        .webhook
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.enabled)
+        .count();
 
-    // FilteredLogger gates by level → MultiLogger fans out to file (+ future backends)
-    let logger: logging::ArcLogger = arc(FilteredLogger::new(
-        arc(
-            MultiLogger::new().add(arc(file_logger)), // Uncomment to add more backends:
-                                                      // .add(arc(logging::http::HttpLogger::new(Default::default())))
-                                                      // .add(arc(logging::otlp::OtlpLogger::new()))
-        ),
-        min_level,
-    ));
+    if enabled_endpoint_count > 0 {
+        let http_logger = HttpLogger::new(cfg.webhook.clone())
+            .await
+            .context("failed to initialize HTTP webhook logger")?;
+        multi_logger = multi_logger.add(arc(http_logger));
+
+        tracing::info!(
+            endpoint_count = enabled_endpoint_count,
+            queue_capacity = cfg.webhook.queue_capacity,
+            timeout_secs = cfg.webhook.timeout_secs,
+            max_retries = cfg.webhook.max_retries,
+            max_payload_bytes = cfg.webhook.max_payload_bytes,
+            max_concurrency = cfg.webhook.max_concurrency,
+            flush_timeout_secs = cfg.webhook.flush_timeout_secs,
+            "HTTP webhook logger enabled"
+        );
+    }
+
+    // FilteredLogger gates by level → MultiLogger fans out to configured backends.
+    let logger: logging::ArcLogger = arc(FilteredLogger::new(arc(multi_logger), min_level));
 
     tracing::info!(
         log_dir = %cfg.log_dir,
