@@ -103,7 +103,10 @@ impl AppServices {
                 cubemaster.clone(),
                 config.instance_type.clone(),
             ),
-            templates: templates::TemplateService::new(cubemaster.clone(), config.instance_type.clone()),
+            templates: templates::TemplateService::new(
+                cubemaster.clone(),
+                config.instance_type.clone(),
+            ),
             volumes: volumes::VolumeService::new(cubemaster),
         }
     }

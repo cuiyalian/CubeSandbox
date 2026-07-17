@@ -515,10 +515,7 @@ impl CubeMasterClient {
     }
 
     /// GET /cube/volume/{volume_id} — get a single volume (with token).
-    pub async fn get_volume(
-        &self,
-        volume_id: &str,
-    ) -> Result<GetVolumeResponse, CubeMasterError> {
+    pub async fn get_volume(&self, volume_id: &str) -> Result<GetVolumeResponse, CubeMasterError> {
         validate_path_segment("volume_id", volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
         let resp = self

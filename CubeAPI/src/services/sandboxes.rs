@@ -220,10 +220,16 @@ impl SandboxService {
         if let Some(mounts) = &body.volume_mounts {
             if !mounts.is_empty() {
                 #[derive(serde::Serialize)]
-                struct MountEntry<'a> { name: &'a str, container_path: &'a str }
+                struct MountEntry<'a> {
+                    name: &'a str,
+                    container_path: &'a str,
+                }
                 let entries: Vec<MountEntry> = mounts
                     .iter()
-                    .map(|m| MountEntry { name: &m.name, container_path: &m.path })
+                    .map(|m| MountEntry {
+                        name: &m.name,
+                        container_path: &m.path,
+                    })
                     .collect();
                 if let Ok(json) = serde_json::to_string(&entries) {
                     annotations.insert("plugin-volume-mounts".to_string(), json);
@@ -231,7 +237,11 @@ impl SandboxService {
             }
         }
 
-        let volumes = if cube_volumes.is_empty() { None } else { Some(cube_volumes) };
+        let volumes = if cube_volumes.is_empty() {
+            None
+        } else {
+            Some(cube_volumes)
+        };
         // Always leave containers empty — CubeMaster injects volume_mounts
         // from the annotation into the template's existing container spec.
         let containers = vec![];

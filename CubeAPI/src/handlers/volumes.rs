@@ -32,9 +32,7 @@ use crate::{
     ),
     security(("ApiKeyAuth" = []))
 )]
-pub async fn list_volumes(
-    State(state): State<AppState>,
-) -> AppResult<impl IntoResponse> {
+pub async fn list_volumes(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     tracing::debug!("list_volumes");
     let items = state.services.volumes.list().await?;
     Ok((StatusCode::OK, Json(items)))

@@ -8,7 +8,7 @@
 use uuid::Uuid;
 
 use crate::{
-    cubemaster::{CubeMasterClient, CubeMasterError, CreateVolumeRequest, ListVolumesRequest},
+    cubemaster::{CreateVolumeRequest, CubeMasterClient, CubeMasterError, ListVolumesRequest},
     error::{AppError, AppResult},
     models::{Volume, VolumeAndToken},
 };
@@ -77,11 +77,7 @@ impl VolumeService {
 
     /// Create a new volume. Returns `VolumeAndToken` so the caller can
     /// hand the token to the volume-content service immediately.
-    pub async fn create(
-        &self,
-        name: String,
-        driver: Option<String>,
-    ) -> AppResult<VolumeAndToken> {
+    pub async fn create(&self, name: String, driver: Option<String>) -> AppResult<VolumeAndToken> {
         let req = CreateVolumeRequest {
             request_id: new_request_id(),
             name,
