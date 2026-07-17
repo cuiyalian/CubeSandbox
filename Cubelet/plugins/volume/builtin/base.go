@@ -20,6 +20,6 @@ import (
 // and override what they need.
 type Base struct{}
 
-func (Base) PluginType() volume.PluginType   { return volume.PluginTypeBuiltin }
+func (Base) PluginType() volume.PluginType                       { return volume.PluginTypeBuiltin }
 func (Base) Init(_ context.Context, _ volume.PluginConfig) error { return nil }
-func (Base) Close() error                    { return nil }
+func (Base) Close() error                                        { return nil }

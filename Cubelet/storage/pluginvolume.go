@@ -185,10 +185,10 @@ func (l *local) attachPluginVolume(
 		// mount the plugin created are released.
 		detachReq := &volume.DetachRequest{
 			SandboxID: opts.SandboxID,
-			Namespace:  ns,
-			VolumeID:   volumeID,
-			Driver:     driver,
-			Metadata:   res.Metadata,
+			Namespace: ns,
+			VolumeID:  volumeID,
+			Driver:    driver,
+			Metadata:  res.Metadata,
 		}
 		if derr := mgr.Detach(ctx, detachReq); derr != nil {
 			log.G(ctx).Warnf("[plugin_volume] rollback detach after invalid hostPath failed: %v", derr)

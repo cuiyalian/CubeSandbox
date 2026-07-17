@@ -33,9 +33,8 @@
 //
 // # Thread safety
 //
-// All exported methods serialise access via a per-store mutex on top of
-// bbolt's own serialisation.  The public API is safe for concurrent use from
-// multiple goroutines.
+// Exported methods rely on bbolt's transaction serialisation (one writer,
+// concurrent readers).  No outer Go mutex is needed.
 //
 // # Recovery after restart
 //
@@ -50,7 +49,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -79,7 +77,6 @@ type RefCountRecord struct {
 // Store is a persistent reference-count store backed by a bbolt database.
 // Obtain one via New; share a single instance across the whole cubelet process.
 type Store struct {
-	mu sync.Mutex
 	db *bolt.DB
 }
 
@@ -143,8 +140,6 @@ type AcquireResult struct {
 // The caller should pass Before to the plugin as MountRequest.RefCount so
 // the plugin can detect first-attach (Before == 0).
 func (s *Store) Acquire(namespace, volumeID, sandboxID, driver string) (AcquireResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var res AcquireResult
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -190,8 +185,6 @@ type ReleaseResult struct {
 // The caller should pass After to the plugin as UnmountRequest.RefCount so
 // the plugin can detect last-detach (After == 0).
 func (s *Store) Release(namespace, volumeID, sandboxID string) (ReleaseResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var res ReleaseResult
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -224,8 +217,6 @@ func (s *Store) Release(namespace, volumeID, sandboxID string) (ReleaseResult, e
 // Get returns the current ref-count for (namespace, volumeID).
 // Returns 0 if no record exists (not an error).
 func (s *Store) Get(namespace, volumeID string) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var count int64
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -244,8 +235,6 @@ func (s *Store) Get(namespace, volumeID string) (int64, error) {
 // GetRecord returns the full RefCountRecord for (namespace, volumeID).
 // ok is false if the record does not exist.
 func (s *Store) GetRecord(namespace, volumeID string) (RefCountRecord, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var rec RefCountRecord
 	var exists bool
@@ -278,8 +267,6 @@ type SandboxRecord struct {
 // ListForSandbox returns all (namespace, volumeID) pairs where sandboxID
 // appears in the SandboxIDs set.  Used during recovery.
 func (s *Store) ListForSandbox(sandboxID string) ([]SandboxRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var result []SandboxRecord
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -327,8 +314,6 @@ type RecoverResult struct {
 // Any sandboxID that appears in the store but is absent from liveSandboxIDs is
 // treated as dead and removed.  Records that reach 0 refs are deleted.
 func (s *Store) RecoverRefCounts(liveSandboxIDs map[string]struct{}) (RecoverResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var res RecoverResult
 
@@ -393,8 +378,6 @@ func (s *Store) RecoverRefCounts(liveSandboxIDs map[string]struct{}) (RecoverRes
 
 // AllRecords returns all records in the store.  Primarily for diagnostics.
 func (s *Store) AllRecords() (map[string]RefCountRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	result := make(map[string]RefCountRecord)
 	err := s.db.View(func(tx *bolt.Tx) error {

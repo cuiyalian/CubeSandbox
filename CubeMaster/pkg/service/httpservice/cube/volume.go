@@ -171,6 +171,9 @@ func handleCreateVolume(_ http.ResponseWriter, r *http.Request, rt *CubeLog.Requ
 		return &singleVolumeRes{Ret: volErr(rt, errorcode.ErrorCode_MasterParamsError, fmt.Sprintf(
 			"volume name exceeds max length %d", models.MaxVolumeNameLen,
 		))}
+	} else if !isValidVolumeName(req.Name) {
+		return &singleVolumeRes{Ret: volErr(rt, errorcode.ErrorCode_MasterParamsError,
+			"volume name must match ^[a-zA-Z0-9_-]+$")}
 	} else {
 		volumeID = req.Name
 	}
@@ -290,4 +293,18 @@ func handleDeleteVolume(_ http.ResponseWriter, r *http.Request, rt *CubeLog.Requ
 
 	rt.RetCode = 0
 	return &deleteVolumeRes{Ret: retOK(), VolumeID: volumeID}
+}
+
+// isValidVolumeName matches CubeAPI's NewVolume::name_is_valid:
+// non-empty names must be ^[a-zA-Z0-9_-]+$ (length checked separately).
+func isValidVolumeName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return name != ""
 }

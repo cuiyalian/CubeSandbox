@@ -35,7 +35,7 @@ CubeSandbox 正在逐步兼容 e2b Volume，为沙箱提供跨生命周期的持
 
 按 [核心原理](#核心原理) 中的 [插件类型](#插件类型) 与各 Hook 小节实现 Create / Destroy（Controller）与 Attach / Detach（Node）。Controller 部署到 **CubeMaster** 节点，Node 部署到 **Cubelet** 节点（同一二进制/进程可同时承担两侧）。
 
-参考实现：[COS 插件](../../../examples/volume/cos/README.zh.md)（one-click 会将 binary 插件放到 `CubeMaster/plugin/` 与 `Cubelet/plugin/`）。
+参考实现：[COS 插件](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)（one-click 会将 binary 插件放到 `CubeMaster/plugin/` 与 `Cubelet/plugin/`）。
 
 ### 配置 CubeMaster / Cubelet 并重启
 
@@ -63,7 +63,7 @@ with Sandbox.create(volume_mounts={"/workspace": vol}) as sb:
 Volume.destroy(vol.volume_id)
 ```
 
-完整生命周期与多沙箱共用见 [SDK 用法](#sdk-用法)。COS 端到端（依赖与凭证）见 [`examples/volume/cos/README.zh.md`](../../../examples/volume/cos/README.zh.md)。
+完整生命周期与多沙箱共用见 [SDK 用法](#sdk-用法)。COS 端到端（依赖与凭证）见 [`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)。
 
 ---
 
@@ -367,7 +367,7 @@ sequenceDiagram
 | `cubesandbox` Python SDK | ✅ 是 | `Volume`、`Sandbox.create(volume_mounts={path: volume})`（e2b dict） |
 | 创建时省略 `driver` | ✅ 是 | CubeMaster 取 `volume_plugins` **列表第一项** |
 
-完整 COS 插件体验见 [`examples/volume/cos/README.zh.md`](../../../examples/volume/cos/README.zh.md)。
+完整 COS 插件体验见 [`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)。
 
 ### 环境准备
 
@@ -513,20 +513,20 @@ volume_plugins:
 
 ## rpc 插件 pb 定义说明
 
-rpc 插件实现 [`volumeplugin.proto`](../../../Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) 中的 gRPC 服务。消息字段与上文 [Hook 定义](#hook-定义) 一致（proto 使用 `snake_case`）。
+rpc 插件实现 [`volumeplugin.proto`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) 中的 gRPC 服务。消息字段与上文 [Hook 定义](#hook-定义) 一致（proto 使用 `snake_case`）。
 
 | 文件 | 说明 |
 |------|------|
-| [`volumeplugin.proto`](../../../Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) | 协议源文件 |
-| [`volumeplugin.pb.go`](../../../Cubelet/api/services/volumeplugin/v1/volumeplugin.pb.go) | 已提交的 Go message |
-| [`volumeplugin_grpc.pb.go`](../../../Cubelet/api/services/volumeplugin/v1/volumeplugin_grpc.pb.go) | 已提交的 gRPC stub |
+| [`volumeplugin.proto`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) | 协议源文件 |
+| [`volumeplugin.pb.go`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.pb.go) | 已提交的 Go message |
+| [`volumeplugin_grpc.pb.go`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin_grpc.pb.go) | 已提交的 gRPC stub |
 
 | Service | 调用方 | RPC |
 |---------|--------|-----|
 | `VolumeControllerService` | CubeMaster | `Create`、`Destroy` |
 | `VolumePluginService` | Cubelet | `Attach`、`Detach` |
 
-修改 proto 后重新生成：`cd Cubelet && make proto`。参考实现：[`examples/volume/cos/rpc/README.zh.md`](../../../examples/volume/cos/rpc/README.zh.md)。
+修改 proto 后重新生成：`cd Cubelet && make proto`。参考实现：[`examples/volume/cos/rpc/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/rpc/README.zh.md)。
 
 ---
 
@@ -551,10 +551,10 @@ rpc 插件实现 [`volumeplugin.proto`](../../../Cubelet/api/services/volumeplug
 
 | 文档 | 内容 |
 |------|------|
-| [`examples/volume/cos/README.zh.md`](../../../examples/volume/cos/README.zh.md) | COS 完整体验（依赖、配置、SDK 验证） |
-| [`examples/volume/cos/binary/README.zh.md`](../../../examples/volume/cos/binary/README.zh.md) | binary 插件脚本细节 |
-| [`examples/volume/cos/rpc/README.zh.md`](../../../examples/volume/cos/rpc/README.zh.md) | rpc 插件构建与部署 |
-| [`examples/volume/cos/verify_volume.py`](../../../examples/volume/cos/verify_volume.py) | Python SDK 验证脚本 |
+| [`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md) | COS 完整体验（依赖、配置、SDK 验证） |
+| [`examples/volume/cos/binary/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/binary/README.zh.md) | binary 插件脚本细节 |
+| [`examples/volume/cos/rpc/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/rpc/README.zh.md) | rpc 插件构建与部署 |
+| [`examples/volume/cos/verify_volume.py`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/verify_volume.py) | Python SDK 验证脚本 |
 
 COS 专属的 Hook 行为、对象布局、实现取舍与排障说明均在上述 example 文档中，本文不再重复。
 
@@ -593,7 +593,7 @@ nsenter -t "$CPID" -m -- mount | grep -E 'volume|fuse'
   --volume-base-dir /data/volume
 ```
 
-COS 插件的手动测试命令见 [`examples/volume/cos/README.zh.md`](../../../examples/volume/cos/README.zh.md)。
+COS 插件的手动测试命令见 [`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)。
 
 ### 常见问题
 

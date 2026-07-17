@@ -35,7 +35,7 @@ Four steps from plugin to a working SDK demo. Details are in the sections linked
 
 Implement Create / Destroy (Controller) and Attach / Detach (Node) per the [Hook subsections under Core Concepts](#plugin-types). Deploy the Controller side to **CubeMaster** nodes and the Node side to **Cubelet** nodes (same binary or process may serve both).
 
-Reference: [COS plugin](../../examples/volume/cos/README.md) (one-click packages the binary under `CubeMaster/plugin/` and `Cubelet/plugin/`).
+Reference: [COS plugin](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md) (one-click packages the binary under `CubeMaster/plugin/` and `Cubelet/plugin/`).
 
 ### Configure CubeMaster / Cubelet and restart
 
@@ -63,7 +63,7 @@ with Sandbox.create(volume_mounts={"/workspace": vol}) as sb:
 Volume.destroy(vol.volume_id)
 ```
 
-Full lifecycle and multi-sandbox sharing: [SDK Usage](#sdk-usage). COS end-to-end (deps + credentials): [`examples/volume/cos/README.md`](../../examples/volume/cos/README.md).
+Full lifecycle and multi-sandbox sharing: [SDK Usage](#sdk-usage). COS end-to-end (deps + credentials): [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md).
 
 ---
 
@@ -369,7 +369,7 @@ Examples below use **Python SDK `cubesandbox` ≥ 0.6.0**. CubeAPI exposes e2b-c
 | `cubesandbox` Python SDK | ✅ Yes | `Volume`, `Sandbox.create(volume_mounts={path: volume})` (e2b dict) |
 | Omit `driver` on create | ✅ Yes | CubeMaster uses the **first** `volume_plugins` entry |
 
-For a full COS plugin walkthrough, see [`examples/volume/cos/README.md`](../../examples/volume/cos/README.md).
+For a full COS plugin walkthrough, see [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md).
 
 ### Environment Setup
 
@@ -515,20 +515,20 @@ volume_plugins:
 
 ## rpc Plugin Proto Definition
 
-rpc plugins implement gRPC services in [`volumeplugin.proto`](../../Cubelet/api/services/volumeplugin/v1/volumeplugin.proto). Message fields match the [Hook definitions](#hooks) above (proto uses `snake_case`).
+rpc plugins implement gRPC services in [`volumeplugin.proto`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.proto). Message fields match the [Hook definitions](#hooks) above (proto uses `snake_case`).
 
 | File | Description |
 |------|-------------|
-| [`volumeplugin.proto`](../../Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) | Protocol source |
-| [`volumeplugin.pb.go`](../../Cubelet/api/services/volumeplugin/v1/volumeplugin.pb.go) | Generated Go messages |
-| [`volumeplugin_grpc.pb.go`](../../Cubelet/api/services/volumeplugin/v1/volumeplugin_grpc.pb.go) | Generated gRPC stubs |
+| [`volumeplugin.proto`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.proto) | Protocol source |
+| [`volumeplugin.pb.go`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin.pb.go) | Generated Go messages |
+| [`volumeplugin_grpc.pb.go`](https://github.com/TencentCloud/CubeSandbox/blob/master/Cubelet/api/services/volumeplugin/v1/volumeplugin_grpc.pb.go) | Generated gRPC stubs |
 
 | Service | Caller | RPCs |
 |---------|--------|------|
 | `VolumeControllerService` | CubeMaster | `Create`, `Destroy` |
 | `VolumePluginService` | Cubelet | `Attach`, `Detach` |
 
-Regenerate after editing proto: `cd Cubelet && make proto`. Reference implementation: [`examples/volume/cos/rpc/README.md`](../../examples/volume/cos/rpc/README.md).
+Regenerate after editing proto: `cd Cubelet && make proto`. Reference implementation: [`examples/volume/cos/rpc/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/rpc/README.md).
 
 ---
 
@@ -553,10 +553,10 @@ The repo ships a **Tencent Cloud COS** reference plugin (binary Shell + rpc Go) 
 
 | Doc | Content |
 |-----|---------|
-| [`examples/volume/cos/README.md`](../../examples/volume/cos/README.md) | Full COS walkthrough (deps, config, SDK verify) |
-| [`examples/volume/cos/binary/README.md`](../../examples/volume/cos/binary/README.md) | binary plugin script details |
-| [`examples/volume/cos/rpc/README.md`](../../examples/volume/cos/rpc/README.md) | rpc plugin build and deploy |
-| [`examples/volume/cos/verify_volume.py`](../../examples/volume/cos/verify_volume.py) | Python SDK verification script |
+| [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md) | Full COS walkthrough (deps, config, SDK verify) |
+| [`examples/volume/cos/binary/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/binary/README.md) | binary plugin script details |
+| [`examples/volume/cos/rpc/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/rpc/README.md) | rpc plugin build and deploy |
+| [`examples/volume/cos/verify_volume.py`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/verify_volume.py) | Python SDK verification script |
 
 COS-specific Hook behavior, object layout, trade-offs, and troubleshooting live in those example docs — not duplicated here.
 
@@ -595,7 +595,7 @@ Replace `/path/to/my-plugin` and `my-storage` with your plugin binary and config
   --volume-base-dir /data/volume
 ```
 
-For COS-specific manual tests, see [`examples/volume/cos/README.md`](../../examples/volume/cos/README.md).
+For COS-specific manual tests, see [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md).
 
 ### Common Issues
 
